@@ -1,0 +1,23 @@
+# Управление конфигурацией окружения
+python-dotenv>=1.0.0
+
+# Excel (чтение .xls — только xlrd < 2.0; для .xlsx используется openpyxl через pandas)
+xlrd<2.0.0
+xlwt>=1.3.0
+openpyxl>=3.1.0
+
+# Excel/CSV через pandas
+pandas>=2.1.1
+
+# PDF (чтение и редакционирование)
+PyMuPDF>=1.23.0
+
+# PDF (дополнительные операции)
+PyPDF2>=1.27.3
+
+# COM-автоматизация Word (Windows only)
+comtypes>=1.1.11
+
+# AI (OpenAI-compatible API)
+#openai>=1.0.0
+#requests>=2.31.0
