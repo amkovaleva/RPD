@@ -1,0 +1,40 @@
+\documentclass[landscape, 12pt, a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[russian]{babel}
+\usepackage{amsmath} 
+\usepackage{enumitem}
+
+%подключение альбомной ориентации
+\usepackage[paper=portrait,pagesize]{typearea}
+\usepackage{lscape}
+\usepackage{pdflscape}
+
+%таблица с разрывами строк
+\usepackage{longtable}
+
+
+\begin{document}
+\begin{landscape}
+
+\begin{center}
+    \textbf{Фонд оценочных средств}  \\
+    \vspace{0.5cm}
+    \textbf{по направлению подготовки 01.03.02  Прикладная математика и информатика } \\
+    \vspace{0.5cm}
+    2024 года приема
+\end{center}
+
+\newpage
+\tableofcontents
+\newpage
+
+% счетчик для  нумерации строк
+\newcounter{row_no}
+\newcommand{\printrowno}{\par\addtocounter{row_no}{1}%
+\textbf{\arabic{row_no}.} }
+
+% подключение файлов от кафедр
+\input{121/index}
+
+\end{landscape}
+\end{document}
