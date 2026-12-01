@@ -31,105 +31,193 @@ def _get_int(key: str, default: int) -> int:
 
 
 # =============================================================================
-# Диски и базовые пути
+# Базовые диски и директории
 # =============================================================================
 
 YANDEX_DISK_DIR: str = _get_env(
     "YANDEX_DISK_DIR",
-    r"D:\YandexDisk"
+    r"D:\YandexDisk",
 )
+"""Путь к Яндекс.Диску — исходные данные (учебные планы, РУПы, нагрузка, ММ)."""
+
+RPD_OUTPUT_DIR: str = _get_env(
+    "RPD_OUTPUT_DIR",
+    r"D:\РПД\RPD",
+)
+"""Путь к выходной директории РПД — вне Яндекс.Диска."""
+
+
+# =============================================================================
+# Диски NIR / Практика
+# =============================================================================
 
 Z_DRIVE_NIR_CORE: str = _get_env(
     "Z_DRIVE_NIR_CORE",
-    r"Z:\NIR\NIRS 2024-2025"
+    r"Z:\NIR\NIRS 2024-2025",
 )
 
 Z_DRIVE_PRACTICE_CORE: str = _get_env(
     "Z_DRIVE_PRACTICE_CORE",
-    r"Z:\NIR\ПРАКТИКА\2024_2025_ПРАКТИКА\2 семестр"
+    r"Z:\NIR\ПРАКТИКА\2024_2025_ПРАКТИКА\2 семестр",
 )
+
 
 # =============================================================================
 # Учебный год
 # =============================================================================
 
 CURRENT_YEAR: int = _get_int("CURRENT_YEAR", 2026)
-CURRENT_YEAR_STR: str = f"{CURRENT_YEAR}-{str(CURRENT_YEAR + 1)[-2:]}"  # e.g. "2026-27"
+CURRENT_YEAR_STR: str = f"{CURRENT_YEAR}-{str(CURRENT_YEAR + 1)[-2:]}"
+"""Текущий учебный год, например '2026-27'."""
+
 
 # =============================================================================
-# Путь к AI API
+# Путь к AI API (опционально)
 # =============================================================================
 
-AI_BASE_URL: str = _get_env("AI_BASE_URL", "https://closeai.com.ru/v1")
+AI_BASE_URL: str = _get_env("AI_BASE_URL", "")
 AI_API_KEY: str = _get_env("AI_API_KEY", "")
 
-# =============================================================================
-# Динамические пути (формируются на основе базовых директорий)
-# =============================================================================
-
-UP_DIR: str = os.path.join(YANDEX_DISK_DIR, rf"Документы зам. деканов\ООП\Планы и РУПы\_УП\{CURRENT_YEAR_STR}")
-RUP_DIR: str = os.path.join(YANDEX_DISK_DIR, rf"Документы зам. деканов\ООП\Планы и РУПы\_РУПЫ\{CURRENT_YEAR_STR}")
-DOP_INFO_DIR: str = os.path.join(UP_DIR, "ADD_INFO")
-
-RPD_DIR: str = os.path.join(YANDEX_DISK_DIR, r"РПД\РПД")
-TITLES_DIR: str = os.path.join(YANDEX_DISK_DIR, rf"РПД\РПД\_Титулы\{CURRENT_YEAR}")
-
-MERGED_RPD_DIR: str = os.path.join(YANDEX_DISK_DIR, r"РПД\РПД\_Итог без подписей")
-NEED_STAMP_RPD_DIR: str = os.path.join(YANDEX_DISK_DIR, r"РПД\РПД\_Итог для подписи")
-STAMPED_RPD_DIR: str = os.path.join(YANDEX_DISK_DIR, r"РПД\РПД\_Итог подписано")
-TOTAL_RPD_DIR: str = os.path.join(YANDEX_DISK_DIR, r"РПД\РПД\_Итог")
-
-MMM_DIR: str = os.path.join(YANDEX_DISK_DIR, r"РПД\Методические материалы")
-OOP_DIR: str = os.path.join(YANDEX_DISK_DIR, rf"РПД\Описания ООП\{CURRENT_YEAR_STR} уч. год")
-
-TITLE_INFO_PATH: str = os.path.join(
-    YANDEX_DISK_DIR,
-    r"Документы зам. деканов\ООП\Утверждение ООП\Реквизиты для титулов.xls"
-)
-
-CARDS_PATH: str = os.path.join(
-    YANDEX_DISK_DIR,
-    rf"Документы зам. деканов\Нагрузка\{CURRENT_YEAR_STR}"
-)
-
-# Путь к RPD на подпись (E:\ — внешний диск/раздел)
-SIGNED_PATH: str = _get_env(
-    "SIGNED_PATH",
-    r"E:\РПД на подпись 2026-10-14\РПД подписано"
-)
-SIGNED_RESULT_PATH: str = _get_env(
-    "SIGNED_RESULT_PATH",
-    r"E:\РПД на подпись 2026-10-14\РПД итог"
-)
 
 # =============================================================================
-# Путь к файлу с контрольными по количеству студентов
+# Путь к файлу с контрогентом (опционально)
 # =============================================================================
 
 KONTINGENT_FILE_PATH: str = _get_env("KONTINGENT_FILE_PATH", "")
 
+
+# =============================================================================
+# Динамические пути — Яндекс.Диск (исходные данные)
+# =============================================================================
+
+UP_DIR: str = os.path.join(
+    YANDEX_DISK_DIR,
+    rf"Документы зам. деканов\ООП\Планы и РУПы\_УП\{CURRENT_YEAR_STR}",
+)
+"""Учебные планы на текущий учебный год."""
+
+RUP_DIR: str = os.path.join(
+    YANDEX_DISK_DIR,
+    rf"Документы зам. деканов\ООП\Планы и РУПы\_РУПЫ\{CURRENT_YEAR_STR}",
+)
+"""РУПы на текущий учебный год."""
+
+DOP_INFO_DIR: str = os.path.join(UP_DIR, "ADD_INFO")
+"""Дополнительная информация по учебным планам."""
+
+MMM_DIR: str = os.path.join(
+    YANDEX_DISK_DIR,
+    r"РПД\Методические материалы",
+)
+"""Методические материалы."""
+
+OOP_DIR: str = os.path.join(
+    YANDEX_DISK_DIR,
+    rf"РПД\Описания ООП\{CURRENT_YEAR_STR} уч. год",
+)
+"""Описания ООП."""
+
+TITLE_INFO_PATH: str = os.path.join(
+    YANDEX_DISK_DIR,
+    r"Документы зам. деканов\ООП\Утверждение ООП\Реквизиты для титулов.xls",
+)
+"""Файл с реквизитами для титульных листов."""
+
+CARDS_PATH: str = os.path.join(
+    YANDEX_DISK_DIR,
+    rf"Документы зам. деканов\Нагрузка\{CURRENT_YEAR_STR}",
+)
+"""Карточки нагрузки."""
+
+
+# =============================================================================
+# Динамические пути — выходная директория РПД (вне Яндекс.Диска)
+# =============================================================================
+
+RPD_DIR: str = os.path.join(RPD_OUTPUT_DIR, r"РПД")
+"""Основная директория РПД."""
+
+TITLES_DIR: str = os.path.join(
+    RPD_OUTPUT_DIR,
+    rf"РПД\_Титулы\{CURRENT_YEAR}",
+)
+"""Титульные листы."""
+
+MERGED_RPD_DIR: str = os.path.join(
+    RPD_OUTPUT_DIR,
+    r"РПД\_Итог без подписей",
+)
+"""Итоговые РПД до подписи."""
+
+NEED_STAMP_RPD_DIR: str = os.path.join(
+    RPD_OUTPUT_DIR,
+    r"РПД\_Итог для подписи",
+)
+"""РПД, готовые к подписи."""
+
+STAMPED_RPD_DIR: str = os.path.join(
+    RPD_OUTPUT_DIR,
+    r"РПД\_Итог подписано",
+)
+"""Подписанные РПД."""
+
+TOTAL_RPD_DIR: str = os.path.join(
+    RPD_OUTPUT_DIR,
+    r"РПД\_Итог",
+)
+"""Полная итоговая директория РПД."""
+
+
+# =============================================================================
+# Путь к подписанным РПД (внешний диск/раздел)
+# =============================================================================
+
+SIGNED_PATH: str = _get_env(
+    "SIGNED_PATH",
+    r"E:\РПД на подпись 2026-10-14\РПД подписано",
+)
+
+SIGNED_RESULT_PATH: str = _get_env(
+    "SIGNED_RESULT_PATH",
+    r"E:\РПД на подпись 2026-10-14\РПД итог",
+)
+
+
+# =============================================================================
+# Экспорт публичных переменных
+# =============================================================================
+
 __all__ = [
+    # Базовые диски
     "YANDEX_DISK_DIR",
+    "RPD_OUTPUT_DIR",
+    # NIR / Практика
     "Z_DRIVE_NIR_CORE",
     "Z_DRIVE_PRACTICE_CORE",
+    # Учебный год
     "CURRENT_YEAR",
     "CURRENT_YEAR_STR",
+    # AI API
     "AI_BASE_URL",
     "AI_API_KEY",
+    # Контингент
+    "KONTINGENT_FILE_PATH",
+    # Исходные данные (Яндекс.Диск)
     "UP_DIR",
     "RUP_DIR",
     "DOP_INFO_DIR",
+    "MMM_DIR",
+    "OOP_DIR",
+    "TITLE_INFO_PATH",
+    "CARDS_PATH",
+    # Выходные данные РПД
     "RPD_DIR",
     "TITLES_DIR",
     "MERGED_RPD_DIR",
     "NEED_STAMP_RPD_DIR",
     "STAMPED_RPD_DIR",
     "TOTAL_RPD_DIR",
-    "MMM_DIR",
-    "OOP_DIR",
-    "TITLE_INFO_PATH",
-    "CARDS_PATH",
+    # Подписанные РПД
     "SIGNED_PATH",
     "SIGNED_RESULT_PATH",
-    "KONTINGENT_FILE_PATH",
 ]
