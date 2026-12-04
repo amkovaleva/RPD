@@ -9,3 +9,5 @@ build/
 /scripts/.env
 /архивы/
 /scripts/.idea/
+
+/РПД/*/*/pdf/
