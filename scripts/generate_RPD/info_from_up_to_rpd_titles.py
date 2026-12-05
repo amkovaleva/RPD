@@ -3,8 +3,15 @@ import os
 import xlrd
 import xlwt
 
-from config import *
-from helpers import *
+from config import DOP_INFO_DIR, TITLE_INFO_PATH
+from helpers import (
+    APPROUWE_INFO,
+    SPEC_CODES,
+    SPEC_DATA,
+    FileType,
+    build_result_filename,
+    make_row,
+)
 
 __all__ = ["loadTitleData", "make_one_file_for_titles"]
 
