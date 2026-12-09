@@ -1,8 +1,6 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Извлекает раздел литературы из рабочих программ дисциплин (РПД) и
-сохраняет результат в Excel.
+"""Извлекает раздел литературы из РПД в формате .docx и сохраняет в Excel.
+
+Модуль не запускается сам по себе — вызовите :func:`extract_literature`.
 
 Ожидаемая структура каталогов:
 
@@ -10,10 +8,7 @@
         010302_03/          <- код направления
             2023/           <- год приёма
                 *.docx
-                *.doc
             ...
-        010302_06/
-        ...
 
 Для каждого файла ищется заголовок:
 
@@ -29,29 +24,18 @@
     "Материально-техническая база, необходимая для осуществления
      образовательного процесса"
 
-Использование:
-    pip install python-docx openpyxl pywin32
-    python extract_rpd_literature.py --root "D:\\РПД\\RPD\\РПД" --output "literature.xlsx"
-
-Файлы .doc (старый бинарный формат Word) конвертируются в .docx через
-Microsoft Word (pywin32) или, если Word недоступен, через LibreOffice
-(soffice/libreoffice в PATH). Файлы .docx/.docm читаются напрямую
-через python-docx.
+Файлы .doc не обрабатываются: в конце печатается их список.
 """
 
 from __future__ import annotations
 
-import argparse
 import os
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
-import traceback
-import uuid
-from dataclasses import dataclass
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from typing import Iterator, List, Optional, Sequence, Tuple
+
+from config import RPD_DIR
 
 try:
     from docx import Document
@@ -59,15 +43,19 @@ try:
     from docx.text.paragraph import Paragraph
     from docx.oxml.ns import qn
 except ImportError:  # pragma: no cover
-    print("Не установлен python-docx. Выполните: pip install python-docx", file=sys.stderr)
+    print("Не установлен python-docx. Выполните: pip install python-docx",
+          file=sys.stderr)
     raise
 
 try:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font
 except ImportError:  # pragma: no cover
-    print("Не установлен openpyxl. Выполните: pip install openpyxl", file=sys.stderr)
+    print("Не установлен openpyxl. Выполните: pip install openpyxl",
+          file=sys.stderr)
     raise
+
+__all__ = ["extract_literature", "extract_literature_from_docx"]
 
 
 # ---------------------------------------------------------------------------
@@ -84,10 +72,6 @@ LITERATURE_KEYS: Tuple[str, ...] = (
     "перечень основной и дополнительной литературы",
 )
 
-
-def is_literature_heading(text_norm: str) -> bool:
-    return any(key in text_norm for key in LITERATURE_KEYS)
-
 END_KEYS: Tuple[str, ...] = (
     "образовательные технологии, в том числе электронное обучение",
     "материально-техническая база, необходимая для осуществления "
@@ -101,16 +85,22 @@ EXCEL_CELL_LIMIT = 32_767
 # Управляющие символы, которые openpyxl отказывается записывать в ячейку.
 _ILLEGAL_XLSX_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
+# Через сколько обработанных файлов печатать строку прогресса.
+PROGRESS_STEP = 100
+
 
 # ---------------------------------------------------------------------------
 # Вспомогательные структуры и функции
 # ---------------------------------------------------------------------------
 
-@dataclass
 class Block:
     """Абзац документа (в том числе внутри таблицы)."""
-    text: str
-    style: str = ""
+
+    __slots__ = ("text", "style")
+
+    def __init__(self, text: str, style: str = "") -> None:
+        self.text = text
+        self.style = style
 
 
 def norm(value: str) -> str:
@@ -199,14 +189,14 @@ def _find_heading_spans(
     n = len(blocks)
     i = 0
     while i < n:
-        if is_literature_heading(norm_texts[i]):
+        if any(key in norm_texts[i] for key in LITERATURE_KEYS):
             spans.append((i, i + 1))
             i += 1
             continue
 
         if i + 1 < n and norm_texts[i] and norm_texts[i + 1]:
             joined = norm(blocks[i].text + " " + blocks[i + 1].text)
-            if is_literature_heading(joined):
+            if any(key in joined for key in LITERATURE_KEYS):
                 spans.append((i, i + 2))
                 i += 2
                 continue
@@ -248,7 +238,7 @@ def _collect_literature_text(
             break
 
         # Повторный заголовок литературы (например, в оглавлении).
-        if is_literature_heading(text_norm):
+        if any(key in text_norm for key in LITERATURE_KEYS):
             break
 
         content.append(blocks[j].text)
@@ -295,135 +285,6 @@ def extract_literature_from_docx(docx_path: str) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
-# Конвертация .doc -> .docx через Microsoft Word
-# ---------------------------------------------------------------------------
-
-class DocToDocxConverter:
-    """Конвертирует старые .doc в .docx через Word или LibreOffice."""
-
-    def __init__(self) -> None:
-        self._word = None
-        self._word_unavailable = False
-        self._tmpdir: Optional[str] = None
-
-    def _ensure_tmpdir(self) -> str:
-        if self._tmpdir is None:
-            self._tmpdir = tempfile.mkdtemp(prefix="rpd_doc_")
-        return self._tmpdir
-
-    def _ensure_word(self):
-        if self._word is not None:
-            return
-        try:
-            import win32com.client  # type: ignore
-        except ImportError as exc:  # pragma: no cover
-            raise RuntimeError(
-                "pywin32 не установлен (pip install pywin32)"
-            ) from exc
-
-        self._word = win32com.client.DispatchEx("Word.Application")
-        self._word.Visible = False
-        self._word.DisplayAlerts = 0
-        try:
-            # msoAutomationSecurityForceDisable — не выполнять макросы.
-            self._word.AutomationSecurity = 3
-        except Exception:
-            pass
-        try:
-            self._word.Options.ConfirmConversions = False
-        except Exception:
-            pass
-
-    def _convert_with_word(self, src: str) -> str:
-        self._ensure_word()
-        dst = os.path.join(self._ensure_tmpdir(), uuid.uuid4().hex + ".docx")
-
-        document = self._word.Documents.Open(
-            os.path.abspath(src),
-            ReadOnly=True,
-            AddToRecentFiles=False,
-        )
-        try:
-            # wdFormatXMLDocument = 12 (.docx)
-            document.SaveAs2(os.path.abspath(dst), FileFormat=12)
-        finally:
-            document.Close(False)
-
-        return dst
-
-    def _convert_with_libreoffice(self, src: str) -> str:
-        soffice = shutil.which("soffice") or shutil.which("libreoffice")
-        if not soffice:
-            raise RuntimeError("LibreOffice не найден в PATH")
-
-        outdir = os.path.join(self._ensure_tmpdir(), "lo_" + uuid.uuid4().hex)
-        os.makedirs(outdir, exist_ok=True)
-
-        result = subprocess.run(
-            [
-                soffice,
-                "--headless",
-                "--norestore",
-                "--convert-to",
-                "docx",
-                "--outdir",
-                outdir,
-                os.path.abspath(src),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=180,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                "LibreOffice завершился с ошибкой: "
-                + result.stderr.decode("utf-8", errors="replace")[:500]
-            )
-
-        expected = os.path.join(
-            outdir, os.path.splitext(os.path.basename(src))[0] + ".docx"
-        )
-        if os.path.exists(expected):
-            return expected
-
-        for name in os.listdir(outdir):
-            if name.lower().endswith(".docx"):
-                return os.path.join(outdir, name)
-
-        raise RuntimeError("LibreOffice не создал .docx")
-
-    def convert(self, src: str) -> str:
-        word_error: Optional[Exception] = None
-        if not self._word_unavailable:
-            try:
-                return self._convert_with_word(src)
-            except Exception as exc:
-                word_error = exc
-                # Если не удалось даже запустить Word — больше не пытаемся.
-                if self._word is None:
-                    self._word_unavailable = True
-
-        try:
-            return self._convert_with_libreoffice(src)
-        except Exception as libre_error:
-            raise RuntimeError(
-                "Не удалось конвертировать .doc: "
-                f"Word — {word_error}; LibreOffice — {libre_error}"
-            ) from libre_error
-
-    def close(self) -> None:
-        if self._word is not None:
-            try:
-                self._word.Quit()
-            except Exception:
-                pass
-            self._word = None
-        if self._tmpdir is not None:
-            shutil.rmtree(self._tmpdir, ignore_errors=True)
-            self._tmpdir = None
-
-
-# ---------------------------------------------------------------------------
 # Обход каталогов
 # ---------------------------------------------------------------------------
 
@@ -444,14 +305,17 @@ def _file_kind(path: str) -> str:
     return "unknown"
 
 
-def iter_rpd_files(root: str) -> Iterator[Tuple[str, str, str]]:
-    """
-    Перебирает файлы РПД.
+def _iter_docx_files(root: str) -> Tuple[List[Tuple[str, str, str]], List[str]]:
+    """Собирает .docx-задачи и отдельно список .doc-файлов.
 
-    Возвращает (код_направления, год_приёма, полный_путь).
+    Возвращает (задачи, doc-файлы), где задача — это
+    ``(направление, год, полный_путь)``.
     """
     if not os.path.isdir(root):
         raise FileNotFoundError(f"Каталог не найден: {root}")
+
+    tasks: List[Tuple[str, str, str]] = []
+    doc_files: List[str] = []
 
     for direction in sorted(os.listdir(root)):
         if direction.startswith("_"):
@@ -474,15 +338,62 @@ def iter_rpd_files(root: str) -> Iterator[Tuple[str, str, str]]:
                 for filename in sorted(filenames):
                     if filename.startswith("~$"):
                         continue
+
                     ext = os.path.splitext(filename)[1].lower()
-                    if ext not in (".doc", ".docx", ".docm"):
-                        continue
-                    yield direction, year, os.path.join(dirpath, filename)
+                    full_path = os.path.join(dirpath, filename)
+
+                    if ext == ".doc":
+                        doc_files.append(full_path)
+                    elif ext == ".docx":
+                        # Иногда .docx — это на самом деле старый .doc.
+                        if _file_kind(full_path) == "ole":
+                            doc_files.append(full_path)
+                        else:
+                            tasks.append((direction, year, full_path))
+
+    return tasks, doc_files
+
+
+# ---------------------------------------------------------------------------
+# Параллельная обработка
+# ---------------------------------------------------------------------------
+
+def _extract_task(task: Tuple[str, str, str]):
+    """Обрабатывает один .docx. Выполняется в процессе-воркере."""
+    direction, year, path = task
+    discipline = os.path.splitext(os.path.basename(path))[0]
+
+    try:
+        literature = extract_literature_from_docx(path)
+    except Exception as exc:
+        return direction, year, discipline, f"ОШИБКА: {exc}", "error"
+
+    if literature:
+        return direction, year, discipline, literature, "ok"
+    return direction, year, discipline, "НЕ НАЙДЕНО", "not_found"
+
+
+def _default_workers() -> int:
+    raw = os.environ.get("RPD_LITERATURE_WORKERS", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return max(1, min(8, os.cpu_count() or 4))
 
 
 # ---------------------------------------------------------------------------
 # Excel
 # ---------------------------------------------------------------------------
+
+SHEET_TITLE = "Литература"
+TABLE_HEADERS = ("Направление", "Год приема", "Дисциплина", "Литература")
+COLUMN_WIDTHS = {"A": 18, "B": 12, "C": 45, "D": 110}
+FREEZE_PANES = "A2"
+
+# Стили openpyxl неизменяемы — их можно безопасно переиспользовать.
+HEADER_FONT = Font(bold=True)
+HEADER_ALIGNMENT = Alignment(vertical="center", wrap_text=True)
+BODY_ALIGNMENT = Alignment(vertical="top", wrap_text=True)
+
 
 def clip_for_excel(text: str) -> str:
     text = _ILLEGAL_XLSX_CHARS.sub(" ", text)
@@ -494,14 +405,13 @@ def clip_for_excel(text: str) -> str:
 def write_excel(rows: Sequence[Tuple[str, str, str, str]], output: str) -> None:
     workbook = Workbook()
     sheet = workbook.active
-    sheet.title = "Литература"
+    sheet.title = SHEET_TITLE
 
-    headers = ["Направление", "Год приема", "Дисциплина", "Литература"]
-    sheet.append(headers)
+    sheet.append(TABLE_HEADERS)
 
     for cell in sheet[1]:
-        cell.font = Font(bold=True)
-        cell.alignment = Alignment(vertical="center", wrap_text=True)
+        cell.font = HEADER_FONT
+        cell.alignment = HEADER_ALIGNMENT
 
     for direction, year, discipline, literature in rows:
         sheet.append(
@@ -513,95 +423,103 @@ def write_excel(rows: Sequence[Tuple[str, str, str, str]], output: str) -> None:
             ]
         )
 
-    widths = {"A": 18, "B": 12, "C": 45, "D": 110}
-    for column, width in widths.items():
+    for column, width in COLUMN_WIDTHS.items():
         sheet.column_dimensions[column].width = width
 
     for row in sheet.iter_rows(min_row=2):
         for cell in row:
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.alignment = BODY_ALIGNMENT
 
-    sheet.freeze_panes = "A2"
+    sheet.freeze_panes = FREEZE_PANES
     sheet.auto_filter.ref = sheet.dimensions
 
     workbook.save(output)
 
 
 # ---------------------------------------------------------------------------
-# main
+# Публичный интерфейс
 # ---------------------------------------------------------------------------
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Извлекает раздел литературы из РПД и сохраняет в Excel."
-    )
-    parser.add_argument(
-        "--root",
-        default=r"D:\РПД\RPD\РПД",
-        help="Корневой каталог с папками направлений (по умолчанию: D:\\РПД\\RPD\\РПД)",
-    )
-    parser.add_argument(
-        "--output",
-        default="rpd_literature.xlsx",
-        help="Путь к итоговому Excel-файлу (по умолчанию: rpd_literature.xlsx)",
-    )
-    args = parser.parse_args()
+def _print_doc_files(doc_files: Sequence[str], root: str) -> None:
+    print()
+    print(f"Файлы .doc (не обработаны, нужна конвертация в .docx): "
+          f"{len(doc_files)}")
+    for path in doc_files:
+        try:
+            rel = os.path.relpath(path, root)
+        except ValueError:
+            rel = path
+        print(f"  - {rel}")
 
-    root = os.path.abspath(args.root)
-    output = os.path.abspath(args.output)
+
+def extract_literature(root: Optional[str] = None,
+                       output: Optional[str] = None,
+                       workers: Optional[int] = None
+                       ) -> List[Tuple[str, str, str, str]]:
+    """Извлекает раздел литературы из всех .docx РПД и пишет Excel.
+
+    :param root: корень с папками направлений; по умолчанию ``RPD_DIR``
+    :param output: путь к xlsx; по умолчанию ``rpd_literature.xlsx``
+    :param workers: число процессов; по умолчанию ``min(8, os.cpu_count())``
+    :return: строки (направление, год, дисциплина, литература)
+    """
+    root = os.path.abspath(root or RPD_DIR)
+    output = os.path.abspath(output or "rpd_literature.xlsx")
+    workers = workers or _default_workers()
+
+    print(f"Извлечение литературы из .docx: {root}")
+    tasks, doc_files = _iter_docx_files(root)
+
+    if not tasks:
+        print("Файлов .docx не найдено.")
+        write_excel([], output)
+        _print_doc_files(doc_files, root)
+        print(f"Результат сохранён: {output}")
+        return []
+
+    total = len(tasks)
+    print(f"Файлов .docx: {total}")
 
     rows: List[Tuple[str, str, str, str]] = []
-    converter = DocToDocxConverter()
-    processed = 0
     found = 0
+    errors = 0
 
-    try:
-        for direction, year, path in iter_rpd_files(root):
-            processed += 1
-            discipline = os.path.splitext(os.path.basename(path))[0]
-
+    with ProcessPoolExecutor(max_workers=min(workers, total)) as executor:
+        future_to_task = {
+            executor.submit(_extract_task, task): task for task in tasks
+        }
+        for done, future in enumerate(as_completed(future_to_task), 1):
+            task = future_to_task[future]
             try:
-                kind = _file_kind(path)
-
-                if kind == "ole":
-                    # Старый бинарный .doc — конвертируем в .docx.
-                    docx_path = converter.convert(path)
-                    literature = extract_literature_from_docx(docx_path)
-                elif kind in ("zip", "unknown"):
-                    literature = extract_literature_from_docx(path)
-                elif kind == "rtf":
-                    raise RuntimeError("Файл в формате RTF, а не Word")
-                else:
-                    literature = extract_literature_from_docx(path)
-
+                result = future.result()
             except Exception as exc:
-                literature = f"ОШИБКА: {exc}"
-                print(
-                    f"[ОШИБКА] {os.path.relpath(path, root)}: {exc}",
-                    file=sys.stderr,
-                )
-                traceback.print_exc(file=sys.stderr)
+                # Процесс-воркер упал — фиксируем и продолжаем.
+                direction, year, path = task
+                discipline = os.path.splitext(os.path.basename(path))[0]
+                result = (direction, year, discipline,
+                          f"ОШИБКА: {exc}", "error")
 
-            if literature and not literature.startswith("ОШИБКА:"):
+            direction, year, discipline, literature, status = result
+
+            if status == "ok":
                 found += 1
-                print(f"[OK] {direction}/{year}/{discipline}: {len(literature)} символов")
-            else:
-                if literature is None:
-                    literature = "НЕ НАЙДЕНО"
-                print(f"[--] {direction}/{year}/{discipline}: раздел не найден")
+            elif status == "error":
+                errors += 1
+                print(f"[ОШИБКА] {direction}/{year}/{discipline}: "
+                      f"{literature}")
 
             rows.append((direction, year, discipline, literature))
-    finally:
-        converter.close()
 
+            if done % PROGRESS_STEP == 0 or done == total:
+                print(f"   ... обработано {done}/{total}", flush=True)
+
+    rows.sort(key=lambda row: (row[2], row[0], row[1]))
     write_excel(rows, output)
 
     print()
-    print(f"Обработано файлов: {processed}")
+    print(f"Обработано .docx:         {total}")
     print(f"Раздел литературы найден: {found}")
-    print(f"Результат сохранён: {output}")
-    return 0
-
-
-
-raise SystemExit(main())
+    print(f"Ошибок:                   {errors}")
+    print(f"Результат сохранён:       {output}")
+    _print_doc_files(doc_files, root)
+    return rows

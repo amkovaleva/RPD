@@ -1,9 +1,21 @@
-import os
-import sys
-import zipfile
-import argparse
+"""Сравнение двух деревьев .docx с одинаковой структурой.
+
+Модуль ничего не выполняет при импорте — вызовите :func:`compare_dirs`.
+"""
+
 import hashlib
+import os
+import zipfile
 from xml.etree import ElementTree as ET
+
+__all__ = [
+    "collect_docx_map",
+    "compare_dirs",
+    "docx_text_hash",
+    "extract_docx_text",
+    "is_year_dir",
+    "relpath_from",
+]
 
 W_NS = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 
@@ -134,27 +146,4 @@ def compare_dirs(dir_a: str, dir_b: str, year_len: int = 4, verbose: bool = Fals
     print(f"  Совпадает:             {len(common) - len(diffs) - len(unreadable)}")
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Сравнивает .docx-файлы в двух директориях с одинаковой структурой."
-    )
-    parser.add_argument("dir_a", help="Первая директория (эталон).")
-    parser.add_argument("dir_b", help="Вторая директория (для сравнения).")
-    parser.add_argument("--year-len", type=int, default=4,
-                        help="Сколько первых символов имени папки считать годом (по умолчанию 4).")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Подробный вывод.")
-    args = parser.parse_args()
 
-    if not os.path.isdir(args.dir_a):
-        print(f"Ошибка: '{args.dir_a}' — не папка или не существует.", file=sys.stderr)
-        sys.exit(1)
-    if not os.path.isdir(args.dir_b):
-        print(f"Ошибка: '{args.dir_b}' — не папка или не существует.", file=sys.stderr)
-        sys.exit(1)
-
-    compare_dirs(args.dir_a, args.dir_b, year_len=args.year_len, verbose=args.verbose)
-
-
-dir_from = r"C:\Users\Kovaleva_new\YandexDisk\Аннотации на доработку 2022-23\РПД\РПД по годам приема"
-dir_to = r"C:\Users\Kovaleva_new\GitHub\RPD\РПД"
-compare_dirs(dir_from, dir_to)

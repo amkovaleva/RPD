@@ -1,13 +1,25 @@
 import os
 import shutil
 
-from config import *
+from config import (
+    MERGED_RPD_DIR,
+    NEED_STAMP_RPD_DIR,
+    STAMPED_RPD_DIR,
+    TOTAL_RPD_DIR,
+)
 
 
 def copy_dir(from_dir=MERGED_RPD_DIR, to_dir=NEED_STAMP_RPD_DIR, prefix=""):
+    """Копирует файлы из from_dir в to_dir, создавая недостающие каталоги."""
+    if not os.path.isdir(from_dir):
+        print(f"!!! НЕТ ПАПКИ {from_dir}")
+        return
+
+    os.makedirs(to_dir, exist_ok=True)
+
     for main_dir in os.listdir(from_dir):
 
-        if main_dir[0] == '_':
+        if not main_dir or main_dir.startswith("_"):
             continue
         print("main_dir: " + main_dir)
         main_path = os.path.join(from_dir, main_dir)

@@ -2,25 +2,25 @@ import os
 
 import xlrd
 
-from config import *
+from config import DOP_INFO_DIR, RPD_DIR
 from helpers import build_result_filename, FileType
 
 
-def _check_disc(path, discipline_name, discipline_up_name=""):
-    is_exists = False
-    for ext in [".doc", ".docx", ".rtf", ".pdf"]:
-        disc_path = os.path.join(path, f"{discipline_name}{ext}")
-        if os.path.exists(disc_path) and os.path.isfile(disc_path):
-            is_exists = True
-            if len(discipline_up_name):
-                os.rename(disc_path, os.path.join(path, f"{discipline_up_name}{ext}"))
-            break
-    if (not is_exists) and (not len(discipline_up_name)):
-        is_exists = _check_disc(path, discipline_name.replace("й", "й"), discipline_name)
-        if not is_exists:
-            print(f"-----   РПД {discipline_name} отсутствует")
+def _check_disc(path, discipline_name, is_alt=False):
+    """Проверяет наличие РПД, ничего не переименовывая."""
+    for ext in (".doc", ".docx", ".rtf", ".pdf"):
+        if os.path.isfile(os.path.join(path, f"{discipline_name}{ext}")):
+            return True
 
-    return is_exists
+    if not is_alt:
+        # Иногда «й» хранится как «и» + комбинируемый бриф.
+        alt_name = discipline_name.replace("й", "й")
+        if alt_name != discipline_name:
+            if _check_disc(path, alt_name, True):
+                return True
+        print(f"-----   РПД {discipline_name} отсутствует")
+
+    return False
 
 
 def _check_years(spec_doc, specialization_dir_path, spec):
@@ -40,7 +40,7 @@ def _check_years(spec_doc, specialization_dir_path, spec):
         sheet = spec_doc.sheet_by_index(i)
         year_dir = os.path.join(RPD_DIR, spec, sheet.name)
         if not os.path.exists(year_dir):
-            print(f"{year} год лишний")
+            print(f"{sheet.name} год отсутствует в РПД")
 
 
 def _check_year(spec_doc, year_path, year):
@@ -68,12 +68,19 @@ def _check_year(spec_doc, year_path, year):
             _check_disc(year_path, discipline)
 
         for file_name in os.listdir(year_path):
-            if not os.path.isfile(os.path.join(year_path, file_name)):
+            if file_name.startswith(("~$", ".")):
                 continue
 
-            cur_disc = file_name.split(".")
-            cur_disc.pop()
-            cur_disc = ".".join(cur_disc).strip()
+            file_path = os.path.join(year_path, file_name)
+            if not os.path.isfile(file_path):
+                continue
+
+            cur_disc, ext = os.path.splitext(file_name)
+            if ext.lower() not in (".doc", ".docx", ".rtf", ".pdf"):
+                # Служебные файлы (desktop.ini, *.bak, ~WRL*.tmp) не РПД.
+                continue
+
+            cur_disc = cur_disc.strip()
             if cur_disc not in disciplines:
                 print(f"-----   РПД {cur_disc} лишняя")
 
