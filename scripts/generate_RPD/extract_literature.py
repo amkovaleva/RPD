@@ -31,11 +31,18 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from typing import Iterator, List, Optional, Sequence, Tuple
 
 from config import RPD_DIR
+from helpers.common import (
+    can_use_process_pool,
+    default_workers,
+    file_kind,
+    short_error,
+)
 
 try:
     from docx import Document
@@ -169,9 +176,10 @@ def looks_like_toc(block: Block) -> bool:
     if "toc" in style or "оглавлен" in style or "содержание" in style:
         return True
 
-    # Строка оглавления часто заканчивается номером страницы,
-    # отделённым табуляцией, точками или несколькими пробелами.
-    if re.search(r"(?:\.{2,}|\t|\s{2,})\s*\d{1,4}\s*$", block.text or ""):
+    # Строка оглавления часто заканчивается номером страницы, отделённым
+    # табуляцией или точками. Два пробела — слишком частый признак и в
+    # обычном абзаце, поэтому его не используем.
+    if re.search(r"(?:\.{2,}|\t)\s*\d{1,4}\s*$", block.text or ""):
         return True
     return False
 
@@ -288,23 +296,6 @@ def extract_literature_from_docx(docx_path: str) -> Optional[str]:
 # Обход каталогов
 # ---------------------------------------------------------------------------
 
-def _file_kind(path: str) -> str:
-    """Определяет реальный формат файла по сигнатуре."""
-    try:
-        with open(path, "rb") as handle:
-            head = handle.read(8)
-    except OSError:
-        return "unknown"
-
-    if head[:2] == b"PK":
-        return "zip"  # .docx / .docm
-    if head == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-        return "ole"  # старый .doc
-    if head[:5].lower() == b"{\\rtf":
-        return "rtf"
-    return "unknown"
-
-
 def _iter_docx_files(root: str) -> Tuple[List[Tuple[str, str, str]], List[str]]:
     """Собирает .docx-задачи и отдельно список .doc-файлов.
 
@@ -346,7 +337,7 @@ def _iter_docx_files(root: str) -> Tuple[List[Tuple[str, str, str]], List[str]]:
                         doc_files.append(full_path)
                     elif ext == ".docx":
                         # Иногда .docx — это на самом деле старый .doc.
-                        if _file_kind(full_path) == "ole":
+                        if file_kind(full_path) == "ole":
                             doc_files.append(full_path)
                         else:
                             tasks.append((direction, year, full_path))
@@ -373,11 +364,35 @@ def _extract_task(task: Tuple[str, str, str]):
     return direction, year, discipline, "НЕ НАЙДЕНО", "not_found"
 
 
-def _default_workers() -> int:
-    raw = os.environ.get("RPD_LITERATURE_WORKERS", "").strip()
-    if raw.isdigit() and int(raw) > 0:
-        return int(raw)
-    return max(1, min(8, os.cpu_count() or 4))
+def _failed_result(task: Tuple[str, str, str], exc: BaseException):
+    """Результат для файла, на котором упал воркер."""
+    direction, year, path = task
+    discipline = os.path.splitext(os.path.basename(path))[0]
+    return direction, year, discipline, f"ОШИБКА: {short_error(exc)}", "error"
+
+
+def _iter_results(tasks: Sequence[Tuple[str, str, str]], workers: int):
+    """Параллельная или последовательная обработка задач."""
+    if not can_use_process_pool():
+        print("Пул процессов недоступен (нет защиты __main__), "
+              "обрабатываю последовательно.")
+        for task in tasks:
+            try:
+                yield _extract_task(task)
+            except Exception as exc:
+                yield _failed_result(task, exc)
+        return
+
+    with ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as executor:
+        future_to_task = {
+            executor.submit(_extract_task, task): task for task in tasks
+        }
+        for future in as_completed(future_to_task):
+            task = future_to_task[future]
+            try:
+                yield future.result()
+            except Exception as exc:
+                yield _failed_result(task, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -402,7 +417,32 @@ def clip_for_excel(text: str) -> str:
     return text[: EXCEL_CELL_LIMIT - 20] + "\n...[текст обрезан]"
 
 
-def write_excel(rows: Sequence[Tuple[str, str, str, str]], output: str) -> None:
+def _backup_existing(output: str) -> None:
+    """Сохраняет предыдущий xlsx как ``*.bak`` перед перезаписью."""
+    if not os.path.isfile(output):
+        return
+    backup = output + ".bak"
+    try:
+        shutil.copy2(output, backup)
+    except OSError as exc:
+        print(f"Не удалось создать резервную копию {output}: {exc}",
+              file=sys.stderr)
+        return
+    print(f"Предыдущий результат сохранён: {backup}")
+
+
+def write_excel(
+    rows: Sequence[Tuple[str, str, str, str]],
+    output: str,
+    *,
+    backup_existing: bool = True,
+) -> None:
+    """Записывает xlsx атомарно (через ``.part`` и ``os.replace``)."""
+    output = os.path.abspath(output)
+    parent = os.path.dirname(output)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = SHEET_TITLE
@@ -433,7 +473,19 @@ def write_excel(rows: Sequence[Tuple[str, str, str, str]], output: str) -> None:
     sheet.freeze_panes = FREEZE_PANES
     sheet.auto_filter.ref = sheet.dimensions
 
-    workbook.save(output)
+    if backup_existing:
+        _backup_existing(output)
+
+    part = output + ".part.xlsx"
+    try:
+        workbook.save(part)
+        os.replace(part, output)
+    except OSError:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -454,67 +506,60 @@ def _print_doc_files(doc_files: Sequence[str], root: str) -> None:
 
 def extract_literature(root: Optional[str] = None,
                        output: Optional[str] = None,
-                       workers: Optional[int] = None
+                       workers: Optional[int] = None,
+                       *,
+                       backup_existing: bool = True
                        ) -> List[Tuple[str, str, str, str]]:
     """Извлекает раздел литературы из всех .docx РПД и пишет Excel.
 
     :param root: корень с папками направлений; по умолчанию ``RPD_DIR``
-    :param output: путь к xlsx; по умолчанию ``rpd_literature.xlsx``
+    :param output: путь к xlsx; по умолчанию рядом с ``RPD_DIR``
     :param workers: число процессов; по умолчанию ``min(8, os.cpu_count())``
+    :param backup_existing: сохранить существующий xlsx как ``*.bak``
     :return: строки (направление, год, дисциплина, литература)
     """
     root = os.path.abspath(root or RPD_DIR)
-    output = os.path.abspath(output or "rpd_literature.xlsx")
-    workers = workers or _default_workers()
+    if output is None:
+        output = os.path.join(
+            os.path.dirname(root), "rpd_literature.xlsx"
+        )
+    output = os.path.abspath(output)
+    workers = max(1, int(workers or default_workers("RPD_LITERATURE_WORKERS")))
 
     print(f"Извлечение литературы из .docx: {root}")
     tasks, doc_files = _iter_docx_files(root)
 
     if not tasks:
         print("Файлов .docx не найдено.")
-        write_excel([], output)
+        write_excel([], output, backup_existing=backup_existing)
         _print_doc_files(doc_files, root)
         print(f"Результат сохранён: {output}")
         return []
 
     total = len(tasks)
-    print(f"Файлов .docx: {total}")
+    print(f"Файлов .docx: {total}, процессов: {min(workers, total)}")
 
     rows: List[Tuple[str, str, str, str]] = []
     found = 0
     errors = 0
 
-    with ProcessPoolExecutor(max_workers=min(workers, total)) as executor:
-        future_to_task = {
-            executor.submit(_extract_task, task): task for task in tasks
-        }
-        for done, future in enumerate(as_completed(future_to_task), 1):
-            task = future_to_task[future]
-            try:
-                result = future.result()
-            except Exception as exc:
-                # Процесс-воркер упал — фиксируем и продолжаем.
-                direction, year, path = task
-                discipline = os.path.splitext(os.path.basename(path))[0]
-                result = (direction, year, discipline,
-                          f"ОШИБКА: {exc}", "error")
+    for done, result in enumerate(_iter_results(tasks, workers), 1):
+        direction, year, discipline, literature, status = result
 
-            direction, year, discipline, literature, status = result
+        if status == "ok":
+            found += 1
+        elif status == "error":
+            errors += 1
+            print(f"[ОШИБКА] {direction}/{year}/{discipline}: "
+                  f"{literature}")
 
-            if status == "ok":
-                found += 1
-            elif status == "error":
-                errors += 1
-                print(f"[ОШИБКА] {direction}/{year}/{discipline}: "
-                      f"{literature}")
+        rows.append((direction, year, discipline, literature))
 
-            rows.append((direction, year, discipline, literature))
-
-            if done % PROGRESS_STEP == 0 or done == total:
-                print(f"   ... обработано {done}/{total}", flush=True)
+        if done % PROGRESS_STEP == 0 or done == total:
+            print(f"   ... обработано {done}/{total}", flush=True)
 
     rows.sort(key=lambda row: (row[2], row[0], row[1]))
-    write_excel(rows, output)
+    write_excel(rows, output, backup_existing=backup_existing)
 
     print()
     print(f"Обработано .docx:         {total}")

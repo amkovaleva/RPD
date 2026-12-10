@@ -1,6 +1,11 @@
 import os
 
-from config import Z_DRIVE_NIR_CORE, Z_DRIVE_PRACTICE_CORE, KONTINGENT_FILE_PATH
+from config import (
+    CURRENT_SEMESTER,
+    KONTINGENT_FILE_PATH,
+    Z_DRIVE_NIR_CORE,
+    Z_DRIVE_PRACTICE_CORE,
+)
 
 DIR_PRACTICE_CORE = Z_DRIVE_PRACTICE_CORE
 DIR_NIR_CORE = Z_DRIVE_NIR_CORE
@@ -46,13 +51,21 @@ PRACTICES_1_SEM = {
 NIRS_1_SEM = ['КБ-61СО']
 NIRS_2_SEM = ['ПМИ-31БО', 'ПМИ-32БО','ПМИ-33БО', 'КБ-31СО', 'КБ-41СО',  'ИБ-31БО', 'МКН-31БО']
 
-PRACTICES = PRACTICES_2_SEM
-NIR_GROUPS = NIRS_2_SEM
+if CURRENT_SEMESTER == 1:
+    PRACTICES = PRACTICES_1_SEM
+    NIR_GROUPS = NIRS_1_SEM
+else:
+    PRACTICES = PRACTICES_2_SEM
+    NIR_GROUPS = NIRS_2_SEM
+
 PRACTIC_GROUPS = PRACTICES.keys()
 
 
 
 def make_directories_in_I():
+    if not DIR_NIR_CORE and not DIR_PRACTICE_CORE:
+        print("!!! Не заданы Z_DRIVE_NIR_CORE/Z_DRIVE_PRACTICE_CORE в .env")
+        return
     groups = NIR_GROUPS + list(PRACTIC_GROUPS)
     #groups = ['ИБ-32БО']
     st_file_rows = []
@@ -71,12 +84,27 @@ def make_directories_in_I():
 
 def get_group_dirs(group):
     dirs = []
-    if group in NIR_GROUPS:
+    if group in NIR_GROUPS and DIR_NIR_CORE:
         dirs.append(os.path.join(DIR_NIR_CORE, group))
-    if group in PRACTIC_GROUPS:
+    if group in PRACTIC_GROUPS and DIR_PRACTICE_CORE:
         for practice in PRACTICES[group]:
             dirs.append(os.path.join(DIR_PRACTICE_CORE, group, practice))
     return dirs
+
+
+def _read_kontingent(path):
+    """Читает файл контингента, подбирая кодировку."""
+    for encoding in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            with open(path, "r", encoding=encoding) as handle:
+                return handle.readlines()
+        except UnicodeDecodeError:
+            continue
+        except OSError as exc:
+            print(exc)
+            return []
+    print(f"Не удалось определить кодировку файла: {path}")
+    return []
 
 
 def get_students_in_group(group, file_lines=None):
@@ -84,18 +112,13 @@ def get_students_in_group(group, file_lines=None):
         file_lines = []
     students = []
     if not file_lines and KONTINGENT_FILE_PATH:
-        file = None
-        try:
-            file = open(KONTINGENT_FILE_PATH, 'r', encoding='utf-8')
-            file_lines = file.readlines()
-            if file:
-                file.close()
-        except Exception as inst:
-            print(inst)
-            if file:
-                file.close()
+        file_lines = _read_kontingent(KONTINGENT_FILE_PATH)
+
     for line in file_lines:
         st_info = line.split()
+        if len(st_info) < 2:
+            # Пустые строки и строки без группы не должны ронять разбор.
+            continue
         st_group = st_info.pop()
         if st_group == group:
             students.append(" ".join(st_info))

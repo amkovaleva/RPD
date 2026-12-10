@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from typing import Iterator, List, Optional, Tuple
 
 from config import RPD_DIR
+from helpers.common import file_kind
 
 __all__ = [
     "convert_doc_to_docx",
@@ -54,43 +55,35 @@ __all__ = [
     "Stats",
 ]
 
-MIN_DOCX_SIZE = 1024  # байт; пустой/битый docx заведомо меньше
+MIN_DOCX_SIZE = 256  # байт; заведомо пустой файл меньше
 
 
 # ---------------------------------------------------------------------------
 # Проверка формата
 # ---------------------------------------------------------------------------
 
-def _file_kind(path: str) -> str:
-    """Определяет реальный формат файла по сигнатуре, а не по расширению."""
-    try:
-        with open(path, "rb") as handle:
-            head = handle.read(8)
-    except OSError:
-        return "unknown"
-
-    if head[:2] == b"PK":
-        return "zip"        # .docx / .docm
-    if head == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-        return "ole"        # старый бинарный .doc
-    if head[:5].lower() == b"{\\rtf":
-        return "rtf"
-    return "unknown"
-
-
 def is_valid_docx(path: str) -> bool:
-    """Проверяет, что файл — читаемый OOXML-документ Word."""
+    """Проверяет, что файл — читаемый OOXML-документ Word.
+
+    Полная проверка через ``testzip()`` читает весь архив и на тысячах
+    файлов заметно замедляет работу. Достаточно убедиться, что ключевая
+    запись ``word/document.xml`` существует и распаковывается.
+    """
     try:
         if not os.path.isfile(path) or os.path.getsize(path) < MIN_DOCX_SIZE:
             return False
-        if _file_kind(path) != "zip":
+        if file_kind(path) != "zip":
             return False
         with zipfile.ZipFile(path) as archive:
-            if "word/document.xml" not in archive.namelist():
+            try:
+                info = archive.getinfo("word/document.xml")
+            except KeyError:
                 return False
-            # Проверяем целостность всех записей архива.
-            return archive.testzip() is None
-    except (OSError, zipfile.BadZipFile):
+            if info.file_size <= 0:
+                return False
+            with archive.open("word/document.xml") as document:
+                return bool(document.read(1))
+    except (OSError, zipfile.BadZipFile, RuntimeError):
         return False
 
 
@@ -122,7 +115,7 @@ class DocConverter:
         self._word.Visible = False
         self._word.DisplayAlerts = 0
         try:
-            # msoAutoma`tionSecurityForceDisable — не выполнять макросы.
+            # msoAutomationSecurityForceDisable — не выполнять макросы.
             self._word.AutomationSecurity = 3
         except Exception:
             pass
@@ -138,6 +131,7 @@ class DocConverter:
         last_error: Optional[Exception] = None
         for attempt in range(3):
             try:
+                self._ensure_word()
                 document = self._word.Documents.Open(
                     os.path.abspath(src),
                     ReadOnly=True,
@@ -152,6 +146,9 @@ class DocConverter:
                 return
             except Exception as exc:  # Word иногда отвечает "Call was rejected"
                 last_error = exc
+                # Word мог упасть целиком — пересоздаём COM-объект, иначе
+                # все последующие файлы будут падать на мёртвом экземпляре.
+                self.close()
                 time.sleep(1.0 + attempt)
 
         raise ConversionError(f"Word не смог конвертировать файл: {last_error}")
@@ -162,6 +159,10 @@ class DocConverter:
 
     def close(self) -> None:
         if self._word is not None:
+            try:
+                self._word.DisplayAlerts = 0
+            except Exception:
+                pass
             try:
                 self._word.Quit()
             except Exception:
@@ -176,6 +177,8 @@ class DocConverter:
 def iter_doc_files(root: str, include_service: bool = False) -> Iterator[str]:
     """Перебирает файлы .doc, пропуская временные и служебные каталоги."""
     if os.path.isfile(root):
+        if os.path.splitext(root)[1].lower() != ".doc":
+            raise ValueError(f"Ожидается файл .doc, получено: {root}")
         yield root
         return
 
@@ -269,7 +272,7 @@ def _convert_one(
             pass
 
         converted_by_rename = False
-        if _file_kind(src) == "zip":
+        if file_kind(src) == "zip":
             # Расширение .doc, но содержимое уже OOXML (.docx):
             # конвертация не нужна, достаточно переименовать/скопировать.
             if not is_valid_docx(src):
@@ -306,9 +309,14 @@ def _convert_one(
             stats.deleted += 1
             print(f"[OK] {rel} -> .docx (переименован)")
         else:
-            _remove_source(src)
-            stats.deleted += 1
-            print(f"[OK] {rel} -> .docx (исходный .doc удалён)")
+            try:
+                _remove_source(src)
+                stats.deleted += 1
+                print(f"[OK] {rel} -> .docx (исходный .doc удалён)")
+            except OSError as exc:
+                # Конвертация уже успешна: не считаем файл ошибочным.
+                print(f"[ВНИМАНИЕ] {rel}: .docx создан, но исходный .doc "
+                      f"удалить не удалось: {exc}", file=sys.stderr)
 
     except Exception as exc:
         stats.failed += 1
