@@ -1,8 +1,18 @@
+"""Справочники направлений, сроков обучения и реквизитов."""
+
+from __future__ import annotations
+
 from config import CURRENT_YEAR
 
 
 def get_spec_level(code: str) -> int:
-    """Уровень ООП по коду: 3=бакалавриат, 4=магистратура, 5=аспирантура."""
+    """Срок обучения по коду направления (4/2/6 лет).
+
+    ``0`` — код неизвестного формата. Раньше функция падала на коротком
+    коде (``IndexError``).
+    """
+    if not code or len(code) < 4 or not code[3].isdigit():
+        return 0
     level = code[3]
     if level == "3":
         return 4
@@ -22,8 +32,6 @@ SPEC_INFO = {
         "name": "Информационная безопасность",
         "profile": "Безопасность компьютерных систем (в сфере информационных технологий)",
         "groups": ["ИБ-11БО", "ИБ-21БО", "ИБ-31БО", "ИБ-41БО"],
-        "groups_count": [1, 1, 1, 1],
-        "student_count": [25, 32, 30, 17],
         "from_year": None,
         "to_year": None,
     },
@@ -32,8 +40,6 @@ SPEC_INFO = {
         "name": "Компьютерная безопасность",
         "profile": "Математические методы защиты информации",
         "groups": ["КБ-11СО", "КБ-21СО", "КБ-31СО", "КБ-41СО", "КБ-51СО", "КБ-61СО"],
-        "groups_count": [1, 1, 1, 1, 1, 1],
-        "student_count": [27, 29, 25, 19, 31, 20],
         "from_year": None,
         "to_year": None,
     },
@@ -42,8 +48,6 @@ SPEC_INFO = {
         "name": "Информационная безопасность",
         "profile": "Управление информационной безопасностью",
         "groups": ["ИБМ-11МО", "ИБМ-21МО"],
-        "groups_count": [1, 1],
-        "student_count": [5, 6],
         "from_year": None,
         "to_year": 2025,
     },
@@ -51,12 +55,12 @@ SPEC_INFO = {
         "short": "ПМИ",
         "name": "Прикладная математика и информатика",
         "profile": "Прикладное программирование и информационные технологии",
-        "groups": ["ПМИ-13БО, ПМИ_ТОП-11БО, ПМИ_ТОП-12БО",
-                   "ПМИ-21БО, ПМИ-22БО, ПМИ-23БО",
-                   "ПМИ-31БО, ПМИ-32БО, ПМИ-33БО",
-                   "ПМИ-41БО, ПМИ-42БО, ПМИ-43БО"],
-        "groups_count": [3, 3, 3, 3],
-        "student_count": [55, 28 + 29 + 17, 23 + 27 + 19, 20 + 18 + 13],
+        "groups": [
+            "ПМИ-13БО", "ПМИ_ТОП-11БО", "ПМИ_ТОП-12БО",
+            "ПМИ-21БО", "ПМИ-22БО", "ПМИ-23БО",
+            "ПМИ-31БО", "ПМИ-32БО", "ПМИ-33БО",
+            "ПМИ-41БО", "ПМИ-42БО", "ПМИ-43БО",
+        ],
         "from_year": None,
         "to_year": None,
     },
@@ -65,8 +69,6 @@ SPEC_INFO = {
         "name": "Прикладная математика и информатика",
         "profile": "ПМИ+: науки о данных",
         "groups": ["ПМИ-16БО", "ПМИ-26БО", "ПМИ-36БО", "ПМИ-46БО"],
-        "groups_count": [1, 1, 1, 1],
-        "student_count": [20, 20, 20, 20],
         "from_year": 2026,
         "to_year": None,
     },
@@ -75,8 +77,6 @@ SPEC_INFO = {
         "name": "Прикладная математика и информатика",
         "profile": "Математическое моделирование и численные методы",
         "groups": ["ПМИ-11МО", "ПМИ-21МО"],
-        "groups_count": [1, 1],
-        "student_count": [15, 20],
         "from_year": None,
         "to_year": None,
     },
@@ -85,8 +85,6 @@ SPEC_INFO = {
         "name": "Математика и компьютерные науки",
         "profile": "Программирование, алгоритмы и анализ данных",
         "groups": ["МКН-11БО", "МКН-21БО", "МКН-31БО", "МКН-41БО"],
-        "groups_count": [0, 1, 1, 1],
-        "student_count": [0, 24, 24, 12],
         "from_year": None,
         "to_year": 2025,
     },
@@ -94,9 +92,7 @@ SPEC_INFO = {
         "short": "МКН",
         "name": "Математика и компьютерные науки",
         "profile": "Машинное обучение и основы программной инженерии",
-        "groups": ["МКН-12БО", "МКН-22БО", "МКН-22БО", "МКН-22БО"],
-        "groups_count": [1, 1, 1, 1],
-        "student_count": [25, 25, 25, 25],
+        "groups": ["МКН-12БО", "МКН-22БО", "МКН-32БО", "МКН-42БО"],
         "from_year": 2026,
         "to_year": None,
     },
@@ -105,8 +101,6 @@ SPEC_INFO = {
         "name": "Математика и компьютерные науки",
         "profile": "Компьютерная математика",
         "groups": ["МКН-11МО", "МКН-21МО"],
-        "groups_count": [1, 1],
-        "student_count": [6, 6],
         "from_year": None,
         "to_year": None,
     },
@@ -114,17 +108,14 @@ SPEC_INFO = {
 
 SPEC_CODES = list(SPEC_INFO.keys())
 
-# 4-летние программы (бакалавриат) — второй семестр с сокращённой сеткой
-SPEC_CODES_WITH_SHORT_2_SEM = [
-    code for code in SPEC_CODES if get_spec_level(code) == 4
-]
 
-
-def get_spec_names_by_year(year: int = CURRENT_YEAR) -> dict:
+def get_spec_names_by_year(year: int | None = None) -> dict:
     """Расширить SPEC_INFO по годам приёма.
 
-    :return: {code_год: [name, profile]}
+    :param year: текущий год приёма; по умолчанию ``CURRENT_YEAR``
+    :return: {код_год: [name, profile]}
     """
+    year = CURRENT_YEAR if year is None else year
     res = {}
     for code, info in SPEC_INFO.items():
         level = get_spec_level(code)
@@ -140,6 +131,13 @@ def get_spec_names_by_year(year: int = CURRENT_YEAR) -> dict:
                 continue
             res[f"{code}_{cur_year}"] = [info["name"], info["profile"]]
     return res
+
+
+def refresh_spec_data(year: int | None = None) -> dict:
+    """Пересчитать ``SPEC_DATA`` (например, после смены ``CURRENT_YEAR``)."""
+    global SPEC_DATA
+    SPEC_DATA = get_spec_names_by_year(year)
+    return SPEC_DATA
 
 
 SPEC_DATA = get_spec_names_by_year()
@@ -159,9 +157,9 @@ APPROUWE_INFO: dict[int, str] = {
 __all__ = [
     "SPEC_INFO",
     "SPEC_CODES",
-    "SPEC_CODES_WITH_SHORT_2_SEM",
     "SPEC_DATA",
     "APPROUWE_INFO",
     "get_spec_level",
     "get_spec_names_by_year",
+    "refresh_spec_data",
 ]

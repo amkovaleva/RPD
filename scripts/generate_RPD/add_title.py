@@ -24,53 +24,26 @@ except ImportError:  # pragma: no cover
     import fitz  # PyMuPDF < 1.24
 
 from config import MERGED_RPD_DIR, RPD_DIR, TITLES_DIR
+from helpers.common import (
+    Report,
+    can_use_process_pool,
+    default_workers,
+    is_up_to_date,
+    output_is_pdf_ready,
+    short_error,
+)
 
 __all__ = ["make_whole_rpds"]
 
 # Через сколько обработанных файлов печатать строку прогресса.
 PROGRESS_STEP = 100
-
-
-# =============================================================================
-# Проверка готового PDF
-# =============================================================================
-
-def _output_is_ready(path):
-    """PDF существует, начинается с %PDF- и не обрезан (есть %%EOF)."""
-    try:
-        size = os.path.getsize(path)
-        if size <= 0:
-            return False
-        with open(path, "rb") as handle:
-            if handle.read(5) != b"%PDF-":
-                return False
-            handle.seek(max(0, size - 4096))
-            return b"%%EOF" in handle.read()
-    except OSError:
-        return False
-
-
-def _is_up_to_date(out_file, sources):
-    """Готовый PDF новее всех исходников — пересобирать не нужно."""
-    if not _output_is_ready(out_file):
-        return False
-    try:
-        out_mtime = os.path.getmtime(out_file)
-        return all(out_mtime >= os.path.getmtime(src) for src in sources)
-    except OSError:
-        return False
+# Сколько раз пробовать склеить один файл при временной ошибке.
+MAX_ATTEMPTS = 2
 
 
 # =============================================================================
 # Склейка
 # =============================================================================
-
-def _short_error(exc):
-    text = " ".join(str(exc).split())
-    if len(text) > 200:
-        text = text[:197] + "..."
-    return f"{type(exc).__name__}: {text}"
-
 
 def _merge_pdfs(sources, out_file):
     """Склеивает PDF в ``out_file`` атомарно, через временный файл."""
@@ -104,12 +77,25 @@ def _merge_task(task):
     """Склеивает один файл. Выполняется в процессе-воркере."""
     title_path, body_path, out_file = task
     started = time.perf_counter()
-    try:
-        _merge_pdfs((title_path, body_path), out_file)
-    except Exception as exc:
-        return (out_file, False, _short_error(exc),
-                time.perf_counter() - started)
-    return (out_file, True, None, time.perf_counter() - started)
+
+    last_error = None
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            _merge_pdfs((title_path, body_path), out_file)
+            if not output_is_pdf_ready(out_file):
+                raise RuntimeError("PDF не создан или повреждён")
+            return (out_file, True, None, time.perf_counter() - started)
+        except Exception as exc:
+            last_error = exc
+            try:
+                os.remove(out_file)
+            except OSError:
+                pass
+            if attempt + 1 < MAX_ATTEMPTS:
+                time.sleep(0.5)
+
+    return (out_file, False, short_error(last_error),
+            time.perf_counter() - started)
 
 
 # =============================================================================
@@ -117,14 +103,14 @@ def _merge_task(task):
 # =============================================================================
 
 def _iter_subdirs(path):
-    """Имена вложенных папок, без служебных (``_``, ``.``, ``~$``)."""
+    """Имена вложенных папок, без служебных (``_``, ``.``, ``~``)."""
     names = []
     try:
         with os.scandir(path) as entries:
             for entry in entries:
                 try:
                     if (entry.is_dir()
-                            and not entry.name.startswith(("_", ".", "~$"))):
+                            and not entry.name.startswith(("_", ".", "~"))):
                         names.append(entry.name)
                 except OSError:
                     continue
@@ -134,15 +120,19 @@ def _iter_subdirs(path):
 
 
 def _iter_titles(path):
-    """Имена PDF-титулов в папке (файлы, без временных)."""
+    """Имена PDF-титулов в папке (только PDF, без временных)."""
     names = []
     try:
         with os.scandir(path) as entries:
             for entry in entries:
                 try:
+                    name = entry.name
+                    lower = name.lower()
                     if (entry.is_file()
-                            and not entry.name.startswith(("~$", "."))):
-                        names.append(entry.name)
+                            and lower.endswith(".pdf")
+                            and not lower.endswith(".part.pdf")
+                            and not name.startswith(("~", "."))):
+                        names.append(name)
                 except OSError:
                     continue
     except OSError:
@@ -151,9 +141,10 @@ def _iter_titles(path):
 
 
 def _collect_tasks(force):
-    """Обходит титулы и собирает список (титул, тело, результат)."""
+    """Обходит титулы и собирает задачи, пропуски и ожидаемые файлы."""
     tasks = []
     skipped = 0
+    expected = set()
 
     for spec in _iter_subdirs(TITLES_DIR):
         spec_titles = os.path.join(TITLES_DIR, spec)
@@ -176,9 +167,6 @@ def _collect_tasks(force):
 
             for title in _iter_titles(titles_dir):
                 title_path = os.path.join(titles_dir, title)
-                if not title.lower().endswith(".pdf"):
-                    print(f"   ---НЕ PDF {title_path}")
-                    continue
 
                 is_practical = title.startswith("-")
                 rpd_name = title[1:] if is_practical else title
@@ -191,27 +179,44 @@ def _collect_tasks(force):
                 if is_practical:
                     out_dir = os.path.join(out_dir, "pr")
                 out_file = os.path.join(out_dir, rpd_name)
+                expected.add(os.path.normcase(os.path.abspath(out_file)))
 
-                if not force and _is_up_to_date(out_file,
-                                                (title_path, body_path)):
+                if not force and is_up_to_date(title_path, out_file) \
+                        and is_up_to_date(body_path, out_file):
                     skipped += 1
                     continue
 
                 tasks.append((title_path, body_path, out_file))
 
-    return tasks, skipped
+    return tasks, skipped, expected
+
+
+def _remove_stale(expected):
+    """Удаляет PDF в ``MERGED_RPD_DIR``, для которых больше нет титула."""
+    if not os.path.isdir(MERGED_RPD_DIR):
+        return 0
+
+    removed = 0
+    for dirpath, _dirnames, filenames in os.walk(MERGED_RPD_DIR):
+        for name in filenames:
+            if not name.lower().endswith(".pdf"):
+                continue
+            path = os.path.join(dirpath, name)
+            if os.path.normcase(os.path.abspath(path)) in expected:
+                continue
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
+    if removed:
+        print(f"Удалено устаревших склеек: {removed}")
+    return removed
 
 
 # =============================================================================
 # Запуск пула
 # =============================================================================
-
-def _default_workers():
-    raw = os.environ.get("RPD_MERGE_WORKERS", "").strip()
-    if raw.isdigit() and int(raw) > 0:
-        return int(raw)
-    return max(1, min(8, os.cpu_count() or 4))
-
 
 def _clean_output():
     """Удаляет всё содержимое ``MERGED_RPD_DIR``, оставляя саму папку."""
@@ -229,60 +234,92 @@ def _clean_output():
 
 
 def _run_tasks(tasks, workers):
-    """Склеивает задачи в пуле процессов. Возвращает (результаты, секунды)."""
+    """Склеивает задачи. Возвращает :class:`Report`."""
+    report = Report()
     total = len(tasks)
     started = time.perf_counter()
-    results = []
-    done = 0
 
-    with ProcessPoolExecutor(max_workers=min(workers, total)) as executor:
-        futures = [executor.submit(_merge_task, task) for task in tasks]
-        for future in as_completed(futures):
-            try:
-                result = future.result()
-            except Exception as exc:
-                result = (None, False, f"worker crash: {_short_error(exc)}", 0.0)
-            results.append(result)
-            done += 1
+    if not total:
+        return report
+
+    if not can_use_process_pool():
+        print("Склейка: пул процессов недоступен, работаю последовательно")
+        results = []
+        for done, task in enumerate(tasks, 1):
+            results.append(_merge_task(task))
             if done % PROGRESS_STEP == 0 or done == total:
                 print(f"   ... склеено {done}/{total}", flush=True)
+    else:
+        workers = max(1, min(workers, total))
+        results = []
+        done = 0
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(_merge_task, task) for task in tasks]
+            for future in as_completed(futures):
+                try:
+                    results.append(future.result())
+                except Exception as exc:
+                    results.append((None, False,
+                                    f"worker crash: {short_error(exc)}", 0.0))
+                done += 1
+                if done % PROGRESS_STEP == 0 or done == total:
+                    print(f"   ... склеено {done}/{total}", flush=True)
 
-    return results, time.perf_counter() - started
+    failed = [result for result in results if not result[1]]
+    report.ok = len(results) - len(failed)
+    report.failed = len(failed)
+    report.errors = [(out_file, error) for out_file, _ok, error, _s in failed]
+    report.seconds = time.perf_counter() - started
+
+    print(f"Готово: склеено {report.ok}, ошибок {report.failed}, "
+          f"за {report.seconds:.1f} с")
+    for out_file, error in report.errors:
+        print(f"   --- ОШИБКА {out_file or '?'}: {error}")
+
+    return report
 
 
 # =============================================================================
 # Публичный интерфейс
 # =============================================================================
 
-def make_whole_rpds(force=False, workers=None, clean=False):
+def make_whole_rpds(force=False, workers=None, clean=False, dry_run=False):
     """Склеивает титульные листы и РПД в готовые PDF.
 
     :param force: True — пересобрать даже свежие PDF
     :param workers: число процессов; по умолчанию min(8, os.cpu_count())
     :param clean: True — сначала удалить всё содержимое MERGED_RPD_DIR
+    :param dry_run: True — только показать план, ничего не менять
+    :return: :class:`Report`
     """
     print("Склейка титулов и РПД")
 
-    if clean:
-        _clean_output()
+    if not os.path.isdir(TITLES_DIR):
+        print(f"!!! НЕТ ПАПКИ С ТИТУЛАМИ {TITLES_DIR}")
+        return Report()
 
-    tasks, skipped = _collect_tasks(force)
+    # clean=True удаляет все результаты, поэтому пересобрать нужно всё,
+    # а не только те файлы, которые уже устарели.
+    tasks, skipped, expected = _collect_tasks(force or clean)
 
     if skipped:
         print(f"Пропущено готовых PDF: {skipped}")
 
+    if dry_run:
+        print(f"План: собрать {len(tasks)} PDF; clean={clean}")
+        return Report()
+
+    # Сначала собираем задачи, только потом что-то удаляем.
+    if clean:
+        _clean_output()
+    elif expected:
+        # Пустой список ожидаемых файлов обычно означает, что титулы ещё
+        # не сформированы; в этом случае не удаляем готовые склейки.
+        _remove_stale(expected)
+
     if not tasks:
         print("Нечего склеивать.")
-        return
+        return Report()
 
     print(f"Файлов к склейке: {len(tasks)}")
-    results, seconds = _run_tasks(tasks, workers or _default_workers())
-
-    failed = [result for result in results if not result[1]]
-    merged = len(results) - len(failed)
-
-    print(f"Готово: склеено {merged}, ошибок {len(failed)}, "
-          f"за {seconds:.1f} с")
-
-    for out_file, _ok, error, _seconds in failed:
-        print(f"   --- ОШИБКА {out_file or '?'}: {error}")
+    return _run_tasks(tasks, workers or default_workers("RPD_MERGE_WORKERS"))

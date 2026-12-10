@@ -2,32 +2,41 @@
 
 Что важно для скорости на нескольких тысячах файлов:
 
-* один экземпляр Word переиспользуется для целой пачки файлов, а не
-  создаётся заново на каждый файл (запуск Word — это 1-3 секунды на файл);
-* файлы всех направлений и годов конвертируются одним общим пулом
-  процессов (раньше на каждый год создавался отдельный пул из 1 воркера);
+* один экземпляр Word переиспользуется для целой пачки файлов;
+* файлы всех направлений и годов конвертируются одним общим пулом;
 * уже готовые PDF пропускаются, если исходник не менялся (``force=True``
   заставляет переконвертировать всё);
-* число процессов можно переопределить переменной окружения
-  ``RPD_PDF_WORKERS``;
+* число процессов можно переопределить переменной ``RPD_PDF_WORKERS``;
 * если экспорт не удался, последняя попытка — печать в PDF через
   «Microsoft Print to PDF» (отключается ``RPD_PRINT_FALLBACK=0``).
 """
 
+from __future__ import annotations
+
 import math
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from config import RPD_DIR
+from helpers.common import (
+    PDF_DIR_NAMES,
+    WORD_EXTENSIONS,
+    Report,
+    can_use_process_pool,
+    default_workers,
+    is_service_name,
+    is_up_to_date,
+    list_year_dirs,
+    output_is_pdf_ready,
+    short_error,
+)
 
-__all__ = [
-    "make_pdfs_of_rpd",
-]
-
-WORD_EXTENSIONS = (".doc", ".docx", ".rtf")
+__all__ = ["make_pdfs_of_rpd"]
 
 # Константы Word COM
 WD_EXPORT_FORMAT_PDF = 17       # wdExportFormatPDF
@@ -37,7 +46,9 @@ WD_DO_NOT_SAVE_CHANGES = 0
 MSO_AUTOMATION_SECURITY_FORCE_DISABLE = 3
 
 # Последняя попытка — печать в PDF через виртуальный принтер.
-PRINT_TO_PDF_PRINTER = "Microsoft Print to PDF"
+PRINT_TO_PDF_PRINTER = os.environ.get(
+    "RPD_PRINT_PRINTER", "Microsoft Print to PDF"
+)
 PRINT_TIMEOUT = 120.0           # секунд на появление PDF после печати
 WD_PRINT_FROM_TO = 3            # wdPrintFromTo
 WD_PRINT_DOCUMENT_CONTENT = 0   # wdPrintDocumentContent
@@ -105,6 +116,11 @@ def _quit_worker_word():
     if word is None:
         return
     try:
+        # Без этого Quit может зависнуть на модальном окне.
+        word.DisplayAlerts = 0
+    except Exception:
+        pass
+    try:
         word.Quit()
     except Exception:
         pass
@@ -127,6 +143,13 @@ def _open_document(word, file_path, read_only=True):
     )
 
 
+def _document_pages(doc):
+    pages = int(doc.ComputeStatistics(WD_STATISTIC_PAGES))
+    if pages <= 0:
+        raise RuntimeError("Word не смог определить число страниц")
+    return pages
+
+
 def _export_range(word, file_path, out_file, with_first_page):
     """Обычный экспорт диапазона страниц.
 
@@ -135,12 +158,17 @@ def _export_range(word, file_path, out_file, with_first_page):
     """
     doc = _open_document(word, file_path)
     try:
+        pages = _document_pages(doc)
+        first_page = 1 if with_first_page else 2
+        if pages < first_page:
+            raise RuntimeError(f"в документе только {pages} страниц(ы)")
+
         doc.ExportAsFixedFormat(
             OutputFileName=os.path.abspath(out_file),
             ExportFormat=WD_EXPORT_FORMAT_PDF,
             Range=WD_EXPORT_FROM_TO,
-            From=(1 if with_first_page else 2),
-            To=10 ** 5,
+            From=first_page,
+            To=pages,
             OpenAfterExport=False,
             OptimizeFor=WD_EXPORT_OPTIMIZE_FOR_PRINT,
             CreateBookmarks=0,
@@ -159,7 +187,6 @@ def _export_full(word, file_path, out_file, method="export"):
     """Экспортирует документ целиком (страницы не обрезаются).
 
     ``method``: ``export`` — ExportAsFixedFormat, ``saveas`` — SaveAs2.
-    Второй путь иногда срабатывает там, где первый роняет Word.
     """
     doc = _open_document(word, file_path, read_only=(method != "saveas"))
     try:
@@ -182,13 +209,6 @@ def _export_full(word, file_path, out_file, method="export"):
             doc.Close(SaveChanges=WD_DO_NOT_SAVE_CHANGES)
         except Exception:
             pass
-
-
-def _short_error(exc):
-    text = " ".join(str(exc).split())
-    if len(text) > 160:
-        text = text[:157] + "..."
-    return f"{type(exc).__name__}: {text}"
 
 
 def _is_word_crash(exc):
@@ -282,10 +302,10 @@ def _wait_for_pdf(path, timeout):
     """Ждёт появления корректного PDF после печати."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if _output_is_ready(path):
+        if output_is_pdf_ready(path):
             return True
         time.sleep(0.5)
-    return _output_is_ready(path)
+    return output_is_pdf_ready(path)
 
 
 def _configure_print(word):
@@ -310,15 +330,8 @@ def _configure_print(word):
             pass
 
 
-def _print_to_pdf(file_path, out_file, with_first_page):
-    """Печатает документ в PDF через «Microsoft Print to PDF».
-
-    Последняя попытка, когда ExportAsFixedFormat и SaveAs2 не сработали.
-    Порт ``... on PORTPROMPT:`` намеренно не используется: именно он
-    вызывает диалог сохранения, который блокирует COM-вызов. Если
-    принтер недоступен, честно возвращаем ошибку, а не подвешиваем воркер.
-    """
-    word = _get_worker_word()
+def _print_with_word(word, file_path, out_file, with_first_page):
+    """Печатает документ через уже созданный экземпляр Word."""
     _configure_print(word)
 
     try:
@@ -326,13 +339,13 @@ def _print_to_pdf(file_path, out_file, with_first_page):
     except Exception as exc:
         raise RuntimeError(
             f"принтер «{PRINT_TO_PDF_PRINTER}» недоступен: "
-            f"{_short_error(exc)}"
+            f"{short_error(exc)}"
         ) from exc
 
     doc = _open_document(word, file_path)
     try:
         doc.Repaginate()
-        pages = int(doc.ComputeStatistics(WD_STATISTIC_PAGES))
+        pages = _document_pages(doc)
         first_page = 1 if with_first_page else 2
         if pages < first_page:
             raise RuntimeError(f"в документе только {pages} страниц(ы)")
@@ -360,12 +373,95 @@ def _print_to_pdf(file_path, out_file, with_first_page):
         )
 
 
+def _print_worker(file_path, out_file, with_first_page):
+    """Печать в отдельном процессе (запускается через ``python -c``)."""
+    try:
+        word = _get_worker_word()
+        _print_with_word(word, file_path, out_file, with_first_page)
+    finally:
+        _quit_worker_word()
+
+
+def _print_to_pdf(file_path, out_file, with_first_page):
+    """Печатает документ в PDF через «Microsoft Print to PDF».
+
+    Печать выполняется в отдельном процессе: если драйвер принтера всё же
+    покажет диалог, родительский воркер не зависнет навсегда — процесс
+    будет остановлен по таймауту.
+    """
+    script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = (
+        "import sys; "
+        "from generate_RPD.word_to_pdf import _print_worker; "
+        "_print_worker(sys.argv[1], sys.argv[2], sys.argv[3] == '1')"
+    )
+    command = [
+        sys.executable,
+        "-c",
+        code,
+        os.path.abspath(file_path),
+        os.path.abspath(out_file),
+        "1" if with_first_page else "0",
+    ]
+    creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+
+    process = subprocess.Popen(
+        command,
+        cwd=script_dir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=creationflags,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=PRINT_TIMEOUT + 30)
+    except subprocess.TimeoutExpired as exc:
+        # Зависший Word мог открыть диалог принтера. Убиваем всё дерево
+        # процессов, иначе WINWORD.EXE останется висеть в системе.
+        _kill_process_tree(process.pid)
+        try:
+            process.communicate(timeout=10)
+        except Exception:
+            pass
+        # Печать могла успеть завершиться, а завис только Word при выходе.
+        if output_is_pdf_ready(out_file):
+            return
+        _remove_file(out_file)
+        raise RuntimeError(
+            f"печать не завершилась за {PRINT_TIMEOUT + 30:.0f} с"
+        ) from exc
+
+    if process.returncode != 0:
+        _remove_file(out_file)
+        message = (stderr or stdout or "").strip()
+        raise RuntimeError(
+            f"печать завершилась с кодом {process.returncode}: "
+            f"{short_error(RuntimeError(message), limit=300)}"
+        )
+
+
+def _kill_process_tree(pid):
+    """Принудительно завершает процесс и его потомков."""
+    if os.name != "nt":
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+        return
+
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            timeout=20,
+            creationflags=0x08000000,  # CREATE_NO_WINDOW
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def _convert_one(task):
     """Конвертирует один файл. Выполняется в процессе-воркере.
-
-    Сначала обычный экспорт диапазона, затем альтернативный экспорт:
-    весь документ целиком с обрезкой первой страницы, затем печать
-    в PDF через виртуальный принтер.
 
     :return: (путь_к_исходнику, успех, текст_ошибки, секунды)
     """
@@ -377,18 +473,21 @@ def _convert_one(task):
     def elapsed():
         return time.perf_counter() - started
 
+    def succeeded():
+        return output_is_pdf_ready(out_file)
+
     # --- 1. Обычный экспорт (с повторами при занятости Word) ---------------
     for attempt in range(MAX_ATTEMPTS):
         try:
             word = _get_worker_word()
             _export_range(word, file_path, out_file, with_first_page)
-            return (file_path, True, None, elapsed())
+            if succeeded():
+                return (file_path, True, None, elapsed())
+            raise RuntimeError("PDF не создан или повреждён")
         except Exception as exc:
-            errors.append(f"export#{attempt + 1}: {_short_error(exc)}")
+            errors.append(f"export#{attempt + 1}: {short_error(exc)}")
             _quit_worker_word()
             _remove_file(out_file)
-            # Word именно упал (а не был занят) — повторять бессмысленно,
-            # сразу переходим к альтернативному экспорту.
             if _is_word_crash(exc):
                 break
 
@@ -402,26 +501,28 @@ def _convert_one(task):
     for method in ("export", "saveas"):
         try:
             _full_export_then_crop(file_path, out_file, with_first_page, method)
-            print(f"WORD {_display_path(file_path)}: сделан альтернативный "
-                  f"экспорт и обрезка первой страницы ({method})", flush=True)
-            return (file_path, True, None, elapsed())
+            if succeeded():
+                print(f"WORD {_display_path(file_path)}: сделан альтернативный "
+                      f"экспорт и обрезка первой страницы ({method})", flush=True)
+                return (file_path, True, None, elapsed())
+            raise RuntimeError("PDF не создан или повреждён")
         except Exception as exc:
-            errors.append(f"{method}: {_short_error(exc)}")
+            errors.append(f"{method}: {short_error(exc)}")
             _remove_file(out_file)
 
     # --- 3. Печать в PDF через «Microsoft Print to PDF» --------------------
     if _print_fallback_enabled():
         try:
             _print_to_pdf(file_path, out_file, with_first_page)
-            print(f"WORD {_display_path(file_path)}: напечатан в PDF "
-                  f"({PRINT_TO_PDF_PRINTER})", flush=True)
-            return (file_path, True, None, elapsed())
+            if succeeded():
+                print(f"WORD {_display_path(file_path)}: напечатан в PDF "
+                      f"({PRINT_TO_PDF_PRINTER})", flush=True)
+                return (file_path, True, None, elapsed())
+            raise RuntimeError("PDF не создан или повреждён")
         except Exception as exc:
-            errors.append(f"print: {_short_error(exc)}")
+            errors.append(f"print: {short_error(exc)}")
             _remove_file(out_file)
         finally:
-            # После печати Word лучше пересоздать: активный принтер и
-            # состояние документа могли измениться.
             _quit_worker_word()
 
     return (file_path, False, " | ".join(errors), elapsed())
@@ -443,18 +544,17 @@ def _convert_chunk(tasks):
             try:
                 result = _convert_one(task)
             except Exception as exc:
-                # Не даём одному файлу уронить всю пачку.
                 result = (task[0], False,
-                          f"unexpected: {_short_error(exc)}", 0.0)
+                          f"unexpected: {short_error(exc)}", 0.0)
             results.append(result)
 
             file_path, ok, err, seconds = result
             if ok:
                 print(f"WORD {_display_path(file_path)} -> pdf ({seconds:.1f}s)", flush=True)
             else:
-                print(f"==============WORD  {_display_path(file_path)} не удалось {err}!", flush=True)
+                print(f"==============WORD  {_display_path(file_path)} не удалось {err}!",
+                      flush=True)
     finally:
-        # Явно закрываем Word в конце пачки, чтобы не копились процессы.
         _quit_worker_word()
     return results
 
@@ -463,30 +563,6 @@ def _convert_chunk(tasks):
 # Сбор задач и запуск пула
 # =============================================================================
 
-def _output_is_ready(path):
-    """PDF существует, начинается с %PDF- и не обрезан (есть %%EOF)."""
-    try:
-        size = os.path.getsize(path)
-        if size <= 0:
-            return False
-        with open(path, "rb") as f:
-            if f.read(5) != b"%PDF-":
-                return False
-            f.seek(max(0, size - 4096))
-            return b"%%EOF" in f.read()
-    except OSError:
-        return False
-
-
-def _is_up_to_date(src, dst):
-    if not _output_is_ready(dst):
-        return False
-    try:
-        return os.path.getmtime(dst) >= os.path.getmtime(src)
-    except OSError:
-        return False
-
-
 # Служебные файлы, которые Windows и Word оставляют рядом с PDF.
 _SYSTEM_FILE_NAMES = {
     "desktop.ini",
@@ -494,16 +570,15 @@ _SYSTEM_FILE_NAMES = {
     "ehthumbs.db",
     ".ds_store",
 }
-_SERVICE_SUFFIXES = (".part.pdf", ".tmp", ".crdownload")
+_SERVICE_SUFFIXES = (".part.pdf", ".crdownload")
 
 
 def _cleanup_dir(directory, label):
     """Убирает служебные файлы, оставшиеся после работы Word.
 
-    Удаляются только временные каталоги конвертации, файлы-блокировки Word
-    (``~$...``), недописанные и временные файлы (``*.part.pdf``, ``*.tmp``,
-    ``~WRL*.tmp``) и системные файлы Windows (``desktop.ini``,
-    ``Thumbs.db``). Сами документы и PDF не трогаются.
+    Удаляются только ``~``-файлы Word (``~$...``, ``~WRL*.tmp``),
+    недописанные PDF, временные каталоги конвертации и системные файлы.
+    Обычные ``*.tmp`` не трогаются.
     """
     try:
         with os.scandir(directory) as it:
@@ -525,7 +600,7 @@ def _cleanup_dir(directory, label):
             continue
 
         if (lower in _SYSTEM_FILE_NAMES
-                or name.startswith("~$")
+                or name.startswith("~")
                 or lower.endswith(_SERVICE_SUFFIXES)):
             try:
                 os.remove(entry.path)
@@ -538,33 +613,34 @@ def _cleanup_dir(directory, label):
               f"{_display_path(directory)}", flush=True)
 
 
-# Папки с готовыми PDF, которые имеет смысл очищать при force=True.
-# Обратите внимание на запятую: без неё это строка, а не кортеж.
-_PDF_DIR_NAMES = ("pdf",)
-
-
 def _clear_pdf_dirs(year_path):
     """Удаляет папки с готовыми PDF (при ``force=True``)."""
-    for name in _PDF_DIR_NAMES:
+    for name in PDF_DIR_NAMES:
         path = os.path.join(year_path, name)
         if os.path.isdir(path):
             shutil.rmtree(path, ignore_errors=True)
 
 
-def _collect_tasks(input_dir, output_dir, with_first_page=True, force=False):
-    """Собирает список (source, target, with_first_page) для конвертации.
+def _collect_tasks(input_dir, output_dir, with_first_page=True, force=False,
+                   prepare=True):
+    """Собирает задачи конвертации и копирования PDF.
 
-    По умолчанию конвертируются все страницы: Word-файлы РПД не содержат
-    титула, его добавляет ``make_whole_rpds``. ``with_first_page=False``
-    пропускает первую страницу. Готовые PDF копируются сразу, свежие
-    результаты пропускаются.
+    Для одного базового имени выбирается один источник: Word-файл имеет
+    приоритет над готовым PDF. Если Word-файлов несколько, берётся самый
+    свежий (при равном mtime — ``.docx``). Это не даёт старому PDF
+    «победить» свежий ``.docx`` из-за порядка обхода каталога.
+
+    :return: ``(tasks, copies)``, где task = (src, dst, with_first_page),
+        copy = (src_pdf, dst_pdf).
     """
     tasks = []
-    os.makedirs(output_dir, exist_ok=True)
+    copies = []
 
-    # Убираем служебные файлы, оставшиеся от прерванных запусков.
-    _cleanup_dir(output_dir, "PDF")
+    if prepare:
+        os.makedirs(output_dir, exist_ok=True)
+        _cleanup_dir(output_dir, "PDF")
 
+    sources = {}
     with os.scandir(input_dir) as entries:
         for entry in entries:
             try:
@@ -574,43 +650,54 @@ def _collect_tasks(input_dir, output_dir, with_first_page=True, force=False):
                 continue
 
             name = entry.name
-            if name.startswith(".") or name.startswith("~$"):
-                continue
-            if name.endswith(".bak"):
+            if is_service_name(name):
                 continue
 
             base, ext = os.path.splitext(name)
             ext = ext.lower()
             out_file = os.path.join(output_dir, base + ".pdf")
 
-            if ext == ".pdf":
-                if force or not _is_up_to_date(entry.path, out_file):
-                    try:
-                        shutil.copyfile(entry.path, out_file)
-                    except OSError as exc:
-                        print(f"==============WORD  {name} не удалось скопировать: {exc}!")
-                    else:
-                        print(f"WORD {name} PDF был скопирован!")
-                continue
+            if ext in WORD_EXTENSIONS:
+                bucket = sources.setdefault(base, {})
+                previous = bucket.get("word")
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                if (previous is None
+                        or mtime > previous[2]
+                        or (mtime == previous[2] and ext == ".docx")):
+                    bucket["word"] = (entry.path, out_file, mtime, ext)
+            elif ext == ".pdf":
+                sources.setdefault(base, {})["pdf"] = (entry.path, out_file)
 
-            if ext not in WORD_EXTENSIONS:
-                print(f"==============WORD  {name} не имеет нужное расширение!")
-                continue
+    for base in sorted(sources):
+        chosen = sources[base]
+        if "word" in chosen:
+            src, out_file = chosen["word"][:2]
+            if force or not is_up_to_date(src, out_file):
+                tasks.append((src, out_file, with_first_page))
+        elif "pdf" in chosen:
+            src, out_file = chosen["pdf"]
+            if force or not is_up_to_date(src, out_file):
+                copies.append((src, out_file))
 
-            if not force and _is_up_to_date(entry.path, out_file):
-                continue
-
-            tasks.append((entry.path, out_file, with_first_page))
-
-    return tasks
+    return tasks, copies
 
 
-def _default_workers():
-    raw = os.environ.get("RPD_PDF_WORKERS", "").strip()
-    if raw.isdigit() and int(raw) > 0:
-        return int(raw)
-    # Word не масштабируется линейно, 8 экземпляров — практический предел.
-    return max(1, min(8, os.cpu_count() or 4))
+def _copy_pdfs(copies):
+    """Копирует готовые PDF, сохраняя дату изменения исходника."""
+    done = 0
+    for src, dst in copies:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+            shutil.copy2(src, dst)
+            done += 1
+        except OSError as exc:
+            print(f"==============PDF  {_display_path(src)} не удалось "
+                  f"скопировать: {short_error(exc)}!", flush=True)
+    if done:
+        print(f"PDF: скопировано {done} файл(ов)", flush=True)
 
 
 def _split_into_chunks(tasks, workers):
@@ -634,7 +721,6 @@ def _run_batch(tasks, workers):
             try:
                 results.extend(future.result())
             except Exception as exc:
-                # Процесс-воркер упал (например, Word убил процесс).
                 crashed = True
                 print(f"!!! процесс конвертации упал: {exc}")
                 results.extend(
@@ -646,80 +732,86 @@ def _run_batch(tasks, workers):
 
 
 def _run_tasks(tasks, workers=None):
-    """Конвертирует задачи пулом процессов. Возвращает (успех, ошибки)."""
+    """Конвертирует задачи пулом процессов. Возвращает :class:`Report`."""
+    report = Report()
     if not tasks:
-        return 0, 0
+        return report
 
-    workers = min(workers or _default_workers(), len(tasks))
     started = time.perf_counter()
-    print(f"WORD: файлов к конвертации {len(tasks)}, процессов {workers}", flush=True)
+    workers = max(1, min(workers or default_workers("RPD_PDF_WORKERS"),
+                         len(tasks)))
+    print(f"WORD: файлов к конвертации {len(tasks)}, процессов {workers}",
+          flush=True)
+
+    if not can_use_process_pool():
+        print("WORD: пул процессов недоступен (нет защиты __main__), "
+              "работаю последовательно", flush=True)
+        results = _convert_chunk(tasks)
+    else:
+        results, crashed = _run_batch(tasks, workers)
+
+        # Второй проход нужен только если упал сам процесс-воркер.
+        if crashed:
+            retry = [t for t in tasks if not output_is_pdf_ready(t[1])]
+            if retry:
+                print(f"Повторная конвертация: {len(retry)} файл(ов)")
+                second, _ = _run_batch(retry, max(1, workers // 2))
+                results.extend(second)
 
     errors = {}
-    results, crashed = _run_batch(tasks, workers)
     for path, ok, err, _ in results:
         if not ok:
             errors[path] = err
 
-    # Второй проход нужен только если упал сам процесс-воркер и часть
-    # результатов потерялась. Обычные ошибки уже исчерпали все способы.
-    if crashed:
-        retry = [t for t in tasks if not _output_is_ready(t[1])]
-        if retry:
-            print(f"Повторная конвертация: {len(retry)} файл(ов)")
-            second, _ = _run_batch(retry, max(1, workers // 2))
-            for path, ok, err, _ in second:
-                if not ok:
-                    errors[path] = err
+    failed = []
+    for task in tasks:
+        if not output_is_pdf_ready(task[1]):
+            failed.append((task[0], errors.get(task[0], "PDF не создан")))
 
-    failed = [
-        (task[0], errors.get(task[0], "PDF не создан"))
-        for task in tasks
-        if not _output_is_ready(task[1])
-    ]
-    converted = len(tasks) - len(failed)
-    elapsed = time.perf_counter() - started
+    report.ok = len(tasks) - len(failed)
+    report.failed = len(failed)
+    report.errors = failed
+    report.seconds = time.perf_counter() - started
 
     print()
-    print(f"WORD: сконвертировано {converted}, ошибок {len(failed)}, "
-          f"время {elapsed / 60:.1f} мин")
-    if failed:
+    print(f"WORD: сконвертировано {report.ok}, ошибок {report.failed}, "
+          f"время {report.seconds / 60:.1f} мин")
+    if report.errors:
         print("Файлы с ошибками:")
-        for path, err in failed:
+        for path, err in report.errors:
             print(f"  - {_display_path(path)}: {err}")
 
-    return converted, len(failed)
+    return report
 
 
 # =============================================================================
 # Публичный интерфейс
 # =============================================================================
 
-def _iter_year_dirs(oop_path, years):
-    names = os.listdir(oop_path) if years is None else years
-    for year in names:
-        year_path = os.path.join(oop_path, year)
-        if os.path.isdir(year_path):
-            yield year_path
-
-
-def make_pdfs_of_rpd(specs=None, years=None, workers=None, force=False):
+def make_pdfs_of_rpd(specs=None, years=None, workers=None, force=False,
+                     with_first_page=True, dry_run=False):
     """Конвертирует РПД всех (или указанных) направлений в PDF.
 
     Word-файлы РПД не содержат титула, поэтому в PDF попадают все
     страницы; титул добавляет ``make_whole_rpds``.
 
     :param specs: коды направлений; по умолчанию все из SPEC_CODES
-    :param years: годы приёма; по умолчанию все папки в направлении
+    :param years: годы приёма (строка, число или список); по умолчанию все
     :param workers: число процессов с Word; по умолчанию 1-8
     :param force: True — очистить папки ``pdf`` и переконвертировать всё
+    :param with_first_page: False — пропустить первую страницу
+    :param dry_run: True — только показать план, ничего не менять
+    :return: :class:`Report` с числом успешных и неудачных файлов
     """
     if specs is None:
         from helpers.constants import SPEC_CODES
         specs = SPEC_CODES
+    elif isinstance(specs, str):
+        specs = [specs]
 
     all_tasks = []
-    output_dirs = []
-    source_dirs = []
+    all_copies = []
+    year_paths = []
     for spec_code in specs:
         oop_path = os.path.join(RPD_DIR, spec_code)
         if not os.path.isdir(oop_path):
@@ -728,24 +820,38 @@ def make_pdfs_of_rpd(specs=None, years=None, workers=None, force=False):
 
         print(f"Специализация {spec_code}")
 
-        for year_path in _iter_year_dirs(oop_path, years):
+        for year_path in list_year_dirs(oop_path, years):
+            year_paths.append(year_path)
             output_dir = os.path.join(year_path, "pdf")
-            if force:
-                _clear_pdf_dirs(year_path)
-            output_dirs.append(output_dir)
-            source_dirs.append(year_path)
-            all_tasks.extend(
-                _collect_tasks(year_path, output_dir, force=force)
-            )
+            try:
+                tasks, copies = _collect_tasks(
+                    year_path, output_dir,
+                    with_first_page=with_first_page,
+                    force=force,
+                    prepare=not dry_run,
+                )
+            except OSError as exc:
+                print(f"!!! {_display_path(year_path)}: {short_error(exc)}")
+                continue
+            all_tasks.extend(tasks)
+            all_copies.extend(copies)
+
+    if dry_run:
+        print(f"План: {len(all_tasks)} конвертаций, "
+              f"{len(all_copies)} копирований PDF; force={force}")
+        return Report()
+
+    # Только теперь, когда задачи собраны, можно удалять старые PDF.
+    if force:
+        for year_path in year_paths:
+            _clear_pdf_dirs(year_path)
+            # Word и копирование должны куда-то писать результат.
+            os.makedirs(os.path.join(year_path, "pdf"), exist_ok=True)
 
     try:
+        _copy_pdfs(all_copies)
         return _run_tasks(all_tasks, workers)
     finally:
-        # После конвертации убираем служебные и системные файлы:
-        # в папках pdf и рядом с исходными .doc/.docx (файлы ~$...,
-        # ~WRL*.tmp и т.п., которые Word мог оставить после себя).
-        for output_dir in output_dirs:
-            _cleanup_dir(output_dir, "PDF")
-        for source_dir in source_dirs:
-            _cleanup_dir(source_dir, "WORD")
-
+        for year_path in year_paths:
+            _cleanup_dir(os.path.join(year_path, "pdf"), "PDF")
+            _cleanup_dir(year_path, "WORD")
