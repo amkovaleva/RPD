@@ -188,6 +188,7 @@ def copy_files(from_dir: str, to_dir: str) -> int:
             continue
         try:
             shutil.copy2(source, os.path.join(to_dir, file_name))
+            print(f"Copy: {source} -> {os.path.join(to_dir, file_name)}")
             copied += 1
         except OSError as exc:
             print(f"!!! Не удалось скопировать {source}: {exc}")
@@ -212,8 +213,8 @@ def copy_rpd_to_oop(
     if not os.path.isdir(merged_dir):
         print(f"!!! НЕТ ПАПКИ {merged_dir}")
         return 0
-    if not dry_run:
-        os.makedirs(oop_dir, exist_ok=True)
+    if not dry_run and not os.path.isdir(oop_dir):
+        os.makedirs(oop_dir)
 
     copied = 0
     for specialization in sorted(os.listdir(merged_dir)):
@@ -248,9 +249,35 @@ def copy_rpd_to_oop(
 
             for target in (to_rpd, to_pr):
                 if os.path.isdir(target):
-                    shutil.rmtree(target, ignore_errors=True)
+                    shutil.rmtree(target)
 
             copied += copy_files(input_dir_path, to_rpd)
             copied += copy_files(os.path.join(input_dir_path, "pr"), to_pr)
 
     return copied
+
+
+def archive_admission_years(base_dir, out_dir, fmt='zip'):
+    """Архивирует каждую папку «год приема» в out_dir.
+
+    Структура на входе: base_dir/<направление>/<год приема>/*
+    На выходе:          out_dir/ООП_<направление>_<год приема>.<fmt>
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    created = []
+
+    for direction in sorted(os.listdir(base_dir)):
+        d_path = os.path.join(base_dir, direction)
+        if not os.path.isdir(d_path):
+            continue
+        for year in sorted(os.listdir(d_path)):
+            y_path = os.path.join(d_path, year)
+            if not os.path.isdir(y_path):
+                continue
+            archive_base = os.path.join(out_dir, f"ООП_{direction}_{year}")
+            created.append(shutil.make_archive(archive_base, fmt, root_dir=y_path))
+
+    return created
+
+
+archive_admission_years( OOP_DIR, OOP_DIR)

@@ -128,17 +128,6 @@ RUP_DIR: str = os.path.join(
 DOP_INFO_DIR: str = os.path.join(UP_DIR, "ADD_INFO")
 """Дополнительная информация по учебным планам."""
 
-MMM_DIR: str = os.path.join(
-    YANDEX_DISK_DIR,
-    r"РПД\Методические материалы",
-)
-"""Методические материалы."""
-
-OOP_DIR: str = os.path.join(
-    YANDEX_DISK_DIR,
-    rf"РПД\Описания ООП\{CURRENT_YEAR_STR} уч. год",
-)
-"""Описания ООП."""
 
 TITLE_INFO_PATH: str = os.path.join(
     YANDEX_DISK_DIR,
@@ -190,6 +179,17 @@ TOTAL_RPD_DIR: str = os.path.join(
 )
 """Полная итоговая директория РПД."""
 
+MMM_DIR: str = os.path.join(
+    RPD_OUTPUT_DIR,
+    r"РПД\Методические материалы",
+)
+"""Методические материалы."""
+
+OOP_DIR: str = os.path.join(
+    RPD_OUTPUT_DIR,
+    rf"Описания ООП\{CURRENT_YEAR_STR} уч.год",
+)
+"""Описания ООП."""
 
 # =============================================================================
 # Путь к подписанным РПД (внешний диск/раздел)

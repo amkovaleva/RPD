@@ -52,7 +52,7 @@ try:
 except ImportError:  # pragma: no cover
     print("Не установлен python-docx. Выполните: pip install python-docx",
           file=sys.stderr)
-    raise
+    #raise
 
 try:
     from openpyxl import Workbook
